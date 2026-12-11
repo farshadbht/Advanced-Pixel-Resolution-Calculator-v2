@@ -1,0 +1,6 @@
+{
+  "name": "Advanced Pixel Resolution Calculator",
+  "description": "Windows 10 Paint-inspired image editor and pixel resolution calculator created by Kasra Eskandari.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
