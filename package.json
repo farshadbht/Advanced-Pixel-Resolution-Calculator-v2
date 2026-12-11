@@ -32,8 +32,8 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "electron": "^35.0.0",
-    "electron-builder": "^25.1.8",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
@@ -43,6 +43,7 @@
   "build": {
     "appId": "com.kasraeskandari.advancedpixelresolutioncalculator",
     "productName": "Advanced Pixel Resolution Calculator",
+    "npmRebuild": false,
     "directories": {
       "output": "release"
     },
@@ -51,6 +52,7 @@
       "electron/**/*"
     ],
     "win": {
+      "signAndEditExecutable": false,
       "target": [
         {
           "target": "nsis",
@@ -64,10 +66,10 @@
             "x64"
           ]
         }
-      ],
-      "artifactName": "${productName}-${version}-${arch}-${target}.${ext}"
+      ]
     },
     "nsis": {
+      "artifactName": "${productName}-${version}-${arch}-setup.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
