@@ -47,16 +47,21 @@ export function floodFillImageData(
   startX: number,
   startY: number,
   fillHex: string,
-  tolerance: number
+  tolerance: number,
+  patternScale = 1
 ): boolean {
   const { width, height, data } = imageData;
   const x0 = Math.floor(startX);
   const y0 = Math.floor(startY);
   if (x0 < 0 || y0 < 0 || x0 >= width || y0 >= height) return false;
 
+  const safeScale = Math.max(1, Math.min(8, Math.round(patternScale)));
+  const tileSize = 8 * safeScale;
   const isPattern = fillHex.startsWith('pattern:');
   const patternData = isPattern
-    ? getBwPatternCanvas(fillHex).getContext('2d')!.getImageData(0, 0, 8, 8).data
+    ? getBwPatternCanvas(fillHex, safeScale)
+        .getContext('2d')!
+        .getImageData(0, 0, tileSize, tileSize).data
     : null;
 
   const { r: fr, g: fg, b: fb } = hexToRgb(fillHex);
@@ -83,7 +88,7 @@ export function floodFillImageData(
     const idx = pos * 4;
 
     if (patternData) {
-      const pidx = ((py & 7) * 8 + (px & 7)) * 4;
+      const pidx = ((py % tileSize) * tileSize + (px % tileSize)) * 4;
       data[idx] = patternData[pidx];
       data[idx + 1] = patternData[pidx + 1];
       data[idx + 2] = patternData[pidx + 2];

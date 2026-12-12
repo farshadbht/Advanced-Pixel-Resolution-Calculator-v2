@@ -10,7 +10,10 @@ import {
   TextMeta,
   TextureStyle,
 } from '../types/editor';
-import { resolveBaseHexColor } from '../constants/palette';
+import {
+  getPatternScaleFromPenSize,
+  resolveBaseHexColor,
+} from '../constants/palette';
 import {
   floodFillImageData,
   hexToRgb,
@@ -20,6 +23,13 @@ import {
 import { renderBrushStrokeSegment } from '../utils/brushEngine';
 import { renderShapeToCanvas } from '../utils/shapesCatalog';
 import { compositeLayersToCanvas, traceMaskContourSvgPath } from '../utils/contourAndPsd';
+
+export interface TextInputState {
+  x: number;
+  y: number;
+  value: string;
+  editingLayerId?: string;
+}
 
 interface CanvasWorkspaceProps {
   layers: EditorLayer[];
@@ -46,6 +56,11 @@ interface CanvasWorkspaceProps {
   freeHandRotateActive: boolean;
   resolutionPreview: ResolutionPreviewState | null;
   textStyle: Omit<TextMeta, 'content' | 'color1' | 'color2'>;
+  textInputState: TextInputState | null;
+  onChangeTextInputState: (next: TextInputState | null) => void;
+  lockedNotice: string | null;
+  onShowLockedNotice: (msg: string) => void;
+  onClearLockedNotice: () => void;
   onCursorMove: (pos: Point | null) => void;
   onScrollChange: (scrollLeft: number, scrollTop: number) => void;
   onLayerMutated: (pushHistory: boolean) => void;
@@ -55,6 +70,7 @@ interface CanvasWorkspaceProps {
   onCommitSelection: () => void;
   onCancelSelection: () => void;
   onCreateShapeLayer: (rect: Rect) => void;
+  onStartMoveLayers: (targetIds: string[]) => void;
   onUpdateTransformLayers: (
     updater: (layer: EditorLayer) => EditorLayer,
     targetIds: string[]
@@ -124,6 +140,11 @@ export function CanvasWorkspace({
   freeHandRotateActive,
   resolutionPreview,
   textStyle,
+  textInputState,
+  onChangeTextInputState,
+  lockedNotice,
+  onShowLockedNotice,
+  onClearLockedNotice,
   onCursorMove,
   onScrollChange,
   onLayerMutated,
@@ -133,6 +154,7 @@ export function CanvasWorkspace({
   onCommitSelection,
   onCancelSelection,
   onCreateShapeLayer,
+  onStartMoveLayers,
   onUpdateTransformLayers,
   onCommitLayerTransform,
   onCancelLayerTransform,
@@ -149,9 +171,16 @@ export function CanvasWorkspace({
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
   const selectionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const shapePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const [isDragOver, setIsDragOver] = useState(false);
-  const [lockedNotice, setLockedNotice] = useState<string | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
+  const panDragRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
 
   // Drawing / stroke state
   const [isDrawing, setIsDrawing] = useState(false);
@@ -199,14 +228,6 @@ export function CanvasWorkspace({
   const [liveAngleReadout, setLiveAngleReadout] = useState<{
     deg: number;
     fine: boolean;
-  } | null>(null);
-
-  // Inline Text tool overlay
-  const [textInputState, setTextInputState] = useState<{
-    x: number;
-    y: number;
-    value: string;
-    editingLayerId?: string;
   } | null>(null);
 
   const activeLayer = useMemo(
@@ -261,12 +282,12 @@ export function CanvasWorkspace({
       }
     : null;
 
-  // Auto-hide locked notice
+  // Auto-focus live text box whenever opened or switching edited layer
   useEffect(() => {
-    if (!lockedNotice) return;
-    const t = window.setTimeout(() => setLockedNotice(null), 3200);
-    return () => window.clearTimeout(t);
-  }, [lockedNotice]);
+    if (textInputState && textareaRef.current) {
+      textareaRef.current.focus();
+    }
+  }, [textInputState?.editingLayerId, Boolean(textInputState)]);
 
   // Helper: convert mouse event to canvas pixel coords
   const eventToCanvasPoint = (e: React.MouseEvent | MouseEvent, clamp = true): Point => {
@@ -330,7 +351,10 @@ export function CanvasWorkspace({
     const ctx = disp.getContext('2d')!;
     ctx.clearRect(0, 0, canvasWidth, canvasHeight);
 
-    const comp = compositeLayersToCanvas(canvasWidth, canvasHeight, layers);
+    const layersToComposite = textInputState?.editingLayerId
+      ? layers.filter((l) => l.id !== textInputState.editingLayerId)
+      : layers;
+    const comp = compositeLayersToCanvas(canvasWidth, canvasHeight, layersToComposite);
     ctx.drawImage(comp, 0, 0);
 
     if (activeSelection && selectionCanvasRef.current) {
@@ -378,6 +402,7 @@ export function CanvasWorkspace({
     penSize,
     color1,
     color2,
+    textInputState?.editingLayerId,
   ]);
 
   useEffect(() => {
@@ -387,7 +412,9 @@ export function CanvasWorkspace({
   const extractRectSelection = (rect: Rect, mask?: Uint8Array) => {
     if (!activeLayer) return;
     if (activeLayer.locked) {
-      setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
+      onShowLockedNotice(
+        `Layer "${activeLayer.name}" is locked — unlock it in Layers before selecting or modifying pixels.`
+      );
       return;
     }
     if (rect.width < 1 || rect.height < 1) return;
@@ -467,9 +494,13 @@ export function CanvasWorkspace({
   const commitTextOverlay = () => {
     if (!textInputState) return;
     const state = textInputState;
-    setTextInputState(null);
+    onChangeTextInputState(null);
     if (!state.value.trim()) return;
     onCommitTextLayer(state.x, state.y, state.value, state.editingLayerId);
+  };
+
+  const cancelTextOverlay = () => {
+    onChangeTextInputState(null);
   };
 
   const strokeOnLayer = (
@@ -579,13 +610,19 @@ export function CanvasWorkspace({
 
   const handleDoubleClick = (e: React.MouseEvent) => {
     const pt = eventToCanvasPoint(e);
-    // Double-clicking an existing Text layer re-opens live editing
+    // Double-clicking an existing Text layer re-opens its live editable text box
     for (let i = layers.length - 1; i >= 0; i--) {
       const l = layers[i];
-      if (!l.visible || l.locked || l.kind !== 'text' || !l.textMeta) continue;
+      if (!l.visible || l.kind !== 'text' || !l.textMeta) continue;
       if (pt.x >= l.x && pt.x <= l.x + l.width && pt.y >= l.y && pt.y <= l.y + l.height) {
+        if (l.locked) {
+          onShowLockedNotice(
+            `Layer "${l.name}" is locked — unlock it in Layers before editing text.`
+          );
+          return;
+        }
         onStartEditTextLayer(l);
-        setTextInputState({
+        onChangeTextInputState({
           x: l.x,
           y: l.y,
           value: l.textMeta.content,
@@ -635,7 +672,22 @@ export function CanvasWorkspace({
       return;
     }
 
-    // 2. Active Selection Drag Move
+    // 2. Pan / Hand Tool (scrolls viewport smoothly across large canvases)
+    if (activeTool === 'pan') {
+      const sc = scrollContainerRef.current;
+      if (sc) {
+        panDragRef.current = {
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startScrollLeft: sc.scrollLeft,
+          startScrollTop: sc.scrollTop,
+        };
+        setIsPanning(true);
+      }
+      return;
+    }
+
+    // 3. Active Selection Drag Move
     if (activeSelection) {
       if (
         pt.x >= activeSelection.x &&
@@ -655,7 +707,7 @@ export function CanvasWorkspace({
       }
     }
 
-    // 3. Pending Layer Transform Drag Move
+    // 4. Pending Layer Transform Drag Move
     if (layerTransformBox) {
       if (
         pt.x >= layerTransformBox.x &&
@@ -680,13 +732,45 @@ export function CanvasWorkspace({
       }
     }
 
-    // 4. Drawing Tools
-    if (activeTool === 'pencil' || activeTool === 'brush' || activeTool === 'eraser') {
-      const targetLayer = onEnsureDrawableLayer();
-      if (!targetLayer) {
-        setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
+    // 5. Move Tool (Home > Image > Move): moves active or checked unlocked layers
+    if (activeTool === 'move') {
+      const checkedTargets = layers.filter((l) => l.checked);
+      const targets =
+        checkedTargets.length > 0 ? checkedTargets : activeLayer ? [activeLayer] : [];
+      const lockedTarget = targets.find((l) => l.locked);
+      if (lockedTarget) {
+        onShowLockedNotice(
+          `Layer "${lockedTarget.name}" is locked — unlock it in Layers to move or transform.`
+        );
         return;
       }
+      if (targets.length === 0) return;
+      const ids = targets.map((l) => l.id);
+      onStartMoveLayers(ids);
+      let minX = Infinity;
+      let minY = Infinity;
+      for (const t of targets) {
+        minX = Math.min(minX, t.x);
+        minY = Math.min(minY, t.y);
+      }
+      dragMoveRef.current = {
+        kind: 'layers',
+        startPt: pt,
+        origX: minX,
+        origY: minY,
+        origLayers: targets.map((l) => ({
+          id: l.id,
+          x: l.x,
+          y: l.y,
+        })),
+      };
+      return;
+    }
+
+    // 6. Drawing Tools (Strict layer lock enforcement)
+    if (activeTool === 'pencil' || activeTool === 'brush' || activeTool === 'eraser') {
+      const targetLayer = onEnsureDrawableLayer();
+      if (!targetLayer) return;
       const erase = activeTool === 'eraser';
       const strokeColor = erase ? color2 : e.button === 2 ? color2 : color1;
       activeDrawLayerRef.current = targetLayer;
@@ -700,10 +784,7 @@ export function CanvasWorkspace({
 
     if (activeTool === 'fill') {
       const targetLayer = onEnsureDrawableLayer();
-      if (!targetLayer) {
-        setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
-        return;
-      }
+      if (!targetLayer) return;
       const lctx = targetLayer.canvas.getContext('2d')!;
       const lx = Math.round(pt.x - targetLayer.x);
       const ly = Math.round(pt.y - targetLayer.y);
@@ -720,7 +801,16 @@ export function CanvasWorkspace({
           targetLayer.canvas.height
         );
         const fillCol = e.button === 2 ? color2 : color1;
-        if (floodFillImageData(imgData, lx, ly, fillCol, tolerance)) {
+        if (
+          floodFillImageData(
+            imgData,
+            lx,
+            ly,
+            fillCol,
+            tolerance,
+            getPatternScaleFromPenSize(penSize)
+          )
+        ) {
           lctx.putImageData(imgData, 0, 0);
           onLayerMutated(true);
         }
@@ -746,9 +836,13 @@ export function CanvasWorkspace({
 
     if (activeTool === 'text') {
       if (textInputState) {
-        commitTextOverlay();
+        if (textInputState.value.trim()) {
+          commitTextOverlay();
+        } else {
+          onChangeTextInputState({ x: pt.x, y: pt.y, value: '' });
+        }
       } else {
-        setTextInputState({ x: pt.x, y: pt.y, value: '' });
+        onChangeTextInputState({ x: pt.x, y: pt.y, value: '' });
       }
       return;
     }
@@ -759,7 +853,21 @@ export function CanvasWorkspace({
       return;
     }
 
-    // 5. Selection Tools
+    // 7. Selection Tools (Strict layer lock enforcement)
+    if (
+      activeTool === 'rect' ||
+      activeTool === 'freeform' ||
+      activeTool === 'polygon' ||
+      activeTool === 'wand'
+    ) {
+      if (!activeLayer || activeLayer.locked) {
+        onShowLockedNotice(
+          `Layer "${activeLayer?.name || 'Canvas'}" is locked — unlock it in Layers before selecting or editing pixels.`
+        );
+        return;
+      }
+    }
+
     if (activeTool === 'rect') {
       draftStartRef.current = pt;
       setDraftRect({ x: pt.x, y: pt.y, width: 1, height: 1 });
@@ -792,10 +900,7 @@ export function CanvasWorkspace({
     }
 
     if (activeTool === 'wand') {
-      if (!activeLayer || activeLayer.locked) {
-        setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
-        return;
-      }
+      if (!activeLayer) return;
       const lctx = activeLayer.canvas.getContext('2d')!;
       const lx = Math.max(0, Math.min(activeLayer.canvas.width - 1, Math.round(pt.x - activeLayer.x)));
       const ly = Math.max(0, Math.min(activeLayer.canvas.height - 1, Math.round(pt.y - activeLayer.y)));
@@ -823,6 +928,16 @@ export function CanvasWorkspace({
   // Global mousemove & mouseup handlers
   useEffect(() => {
     const onWinMouseMove = (e: MouseEvent) => {
+      // 0. Pan / Hand viewport drag
+      if (panDragRef.current && scrollContainerRef.current) {
+        const p = panDragRef.current;
+        scrollContainerRef.current.scrollLeft =
+          p.startScrollLeft - (e.clientX - p.startClientX);
+        scrollContainerRef.current.scrollTop =
+          p.startScrollTop - (e.clientY - p.startClientY);
+        return;
+      }
+
       const el = displayCanvasRef.current;
       if (!el) return;
       const rawPt = eventToCanvasPoint(e, false);
@@ -1035,6 +1150,11 @@ export function CanvasWorkspace({
     };
 
     const onWinMouseUp = () => {
+      if (panDragRef.current) {
+        panDragRef.current = null;
+        setIsPanning(false);
+        return;
+      }
       if (rotatingRef.current) {
         rotatingRef.current = null;
         setLiveAngleReadout(null);
@@ -1122,11 +1242,17 @@ export function CanvasWorkspace({
   });
 
   const cursorClass =
-    activeTool === 'pencil' ||
-    activeTool === 'brush' ||
-    activeTool === 'eraser' ||
-    activeTool === 'fill' ||
-    activeTool === 'shape'
+    activeTool === 'pan'
+      ? isPanning
+        ? 'cursor-grabbing'
+        : 'cursor-grab'
+      : activeTool === 'move'
+      ? 'cursor-move'
+      : activeTool === 'pencil' ||
+        activeTool === 'brush' ||
+        activeTool === 'eraser' ||
+        activeTool === 'fill' ||
+        activeTool === 'shape'
       ? 'cursor-crosshair'
       : activeTool === 'eyedropper'
       ? 'cursor-copy'
@@ -1285,11 +1411,18 @@ export function CanvasWorkspace({
               type="button"
               onClick={() => {
                 onUnlockActiveLayer();
-                setLockedNotice(null);
+                onClearLockedNotice();
               }}
-              className="px-2 py-0.5 bg-amber-500 hover:bg-amber-400 text-black text-[11px] font-semibold cursor-pointer"
+              className="px-2 py-0.5 bg-amber-500 hover:bg-amber-400 text-black text-[11px] font-semibold cursor-pointer whitespace-nowrap"
             >
-              Unlock Layer
+              {activeLayer?.locked ? `Unlock "${activeLayer.name}"` : 'Unlock Layer'}
+            </button>
+            <button
+              type="button"
+              onClick={onClearLockedNotice}
+              className="px-1.5 py-0.5 bg-black/25 hover:bg-black/40 text-amber-100 text-[11px] cursor-pointer"
+            >
+              Dismiss
             </button>
           </div>
         )}
@@ -1619,46 +1752,74 @@ export function CanvasWorkspace({
             )}
           </svg>
 
-          {/* Inline Text Tool Box (Supports Contextual Font, B/I/U/S, Opaque/Transparent Background) */}
+          {/* Inline Text Tool Box (Stays active while changing Font/Style/Color in Text ribbon) */}
           {textInputState && (
-            <textarea
-              autoFocus
-              value={textInputState.value}
-              onChange={(e) =>
-                setTextInputState({ ...textInputState, value: e.target.value })
-              }
-              onBlur={commitTextOverlay}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  commitTextOverlay();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setTextInputState(null);
-                }
-              }}
-              placeholder="Type text..."
+            <div
+              onMouseDown={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
               style={{
                 left: `${textInputState.x * zoom}px`,
                 top: `${textInputState.y * zoom}px`,
-                color: resolveBaseHexColor(color1),
-                backgroundColor:
-                  textStyle.backgroundMode === 'opaque'
-                    ? resolveBaseHexColor(color2)
-                    : 'rgba(255, 255, 255, 0.25)',
-                fontFamily: `"${textStyle.fontFamily}", sans-serif`,
-                fontSize: `${textStyle.fontSize * zoom}px`,
-                fontWeight: textStyle.bold ? 700 : 400,
-                fontStyle: textStyle.italic ? 'italic' : 'normal',
-                textDecoration: [
-                  textStyle.underline ? 'underline' : '',
-                  textStyle.strikethrough ? 'line-through' : '',
-                ]
-                  .filter(Boolean)
-                  .join(' ') || 'none',
               }}
-              className="absolute z-20 min-w-[160px] min-h-[42px] p-1.5 border border-dashed border-[#1979CA] outline-none resize leading-tight"
-            />
+              className="absolute z-20 flex flex-col items-start"
+            >
+              <textarea
+                ref={textareaRef}
+                autoFocus
+                value={textInputState.value}
+                onChange={(e) =>
+                  onChangeTextInputState({
+                    ...textInputState,
+                    value: e.target.value,
+                  })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    commitTextOverlay();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelTextOverlay();
+                  }
+                }}
+                placeholder="Type text..."
+                style={{
+                  color: resolveBaseHexColor(color1),
+                  backgroundColor:
+                    textStyle.backgroundMode === 'opaque'
+                      ? resolveBaseHexColor(color2)
+                      : 'rgba(255, 255, 255, 0.25)',
+                  fontFamily: `"${textStyle.fontFamily}", sans-serif`,
+                  fontSize: `${textStyle.fontSize * zoom}px`,
+                  fontWeight: textStyle.bold ? 700 : 400,
+                  fontStyle: textStyle.italic ? 'italic' : 'normal',
+                  textDecoration:
+                    [
+                      textStyle.underline ? 'underline' : '',
+                      textStyle.strikethrough ? 'line-through' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ') || 'none',
+                }}
+                className="min-w-[180px] min-h-[46px] p-1.5 border border-dashed border-[#1979CA] outline-none resize leading-tight shadow-sm"
+              />
+              <div className="flex items-center gap-1 mt-1 px-1.5 py-0.5 bg-[#1E2229]/90 text-white border border-[#3B82F6] text-[10.5px] shadow-md">
+                <button
+                  type="button"
+                  onClick={commitTextOverlay}
+                  className="px-1.5 py-0.5 bg-[#1979CA] hover:bg-[#156BB5] text-white font-medium cursor-pointer"
+                >
+                  Apply (Enter)
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelTextOverlay}
+                  className="px-1.5 py-0.5 bg-[#374151] hover:bg-[#4B5563] text-white cursor-pointer"
+                >
+                  Cancel (Esc)
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>

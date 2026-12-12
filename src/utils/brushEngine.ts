@@ -1,5 +1,9 @@
 import { BrushType, Point } from '../types/editor';
-import { resolveBaseHexColor, resolveCanvasFillStyle } from '../constants/palette';
+import {
+  getPatternScaleFromPenSize,
+  resolveBaseHexColor,
+  resolveCanvasFillStyle,
+} from '../constants/palette';
 
 export interface BrushOption {
   id: BrushType;
@@ -26,7 +30,8 @@ export function renderBrushStrokeSegment(
   size: number,
   brush: BrushType
 ): void {
-  const fillStyle = resolveCanvasFillStyle(ctx, colorOrPattern);
+  const patternScale = getPatternScaleFromPenSize(size);
+  const fillStyle = resolveCanvasFillStyle(ctx, colorOrPattern, patternScale);
   const baseHex = resolveBaseHexColor(colorOrPattern);
   const dx = to.x - from.x;
   const dy = to.y - from.y;

@@ -11,6 +11,7 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   FolderOpen,
+  Hand,
   ImagePlus,
   Italic,
   Lasso,
@@ -20,6 +21,7 @@ import {
   Monitor,
   Moon,
   MousePointerClick,
+  Move,
   PaintBucket,
   Paintbrush,
   Palette,
@@ -61,6 +63,7 @@ import {
   BW_PATTERN_SWATCHES,
   CLASSIC_PAINT_PALETTE,
   getBwPatternCssBackground,
+  getPatternScaleFromPenSize,
 } from '../constants/palette';
 import { BRUSH_OPTIONS } from '../utils/brushEngine';
 import {
@@ -226,6 +229,7 @@ export function TopRibbon(props: TopRibbonProps) {
     t === 'resolution';
 
   const toolItems: { id: ActiveTool; label: string; icon: React.ReactNode }[] = [
+    { id: 'pan', label: 'Pan / Hand', icon: <Hand className="w-4 h-4" /> },
     { id: 'pencil', label: 'Pencil', icon: <Pencil className="w-4 h-4" /> },
     { id: 'fill', label: 'Fill bucket', icon: <PaintBucket className="w-4 h-4" /> },
     { id: 'text', label: 'Text', icon: <Type className="w-4 h-4" /> },
@@ -246,10 +250,12 @@ export function TopRibbon(props: TopRibbonProps) {
     { id: 'resolution', label: 'Select by resolution', icon: <SlidersHorizontal className="w-4 h-4" /> },
   ];
 
+  const patternScale = getPatternScaleFromPenSize(props.penSize);
+
   const renderSwatchStyle = (val: string): React.CSSProperties => {
     if (val.startsWith('pattern:')) {
       return {
-        backgroundImage: getBwPatternCssBackground(val),
+        backgroundImage: getBwPatternCssBackground(val, patternScale),
         backgroundRepeat: 'repeat',
         imageRendering: 'pixelated',
       };
@@ -573,12 +579,27 @@ export function TopRibbon(props: TopRibbonProps) {
                   </button>
                 </div>
 
-                <div className="flex flex-col justify-center gap-0.5">
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => props.onSelectTool('move')}
+                    disabled={!props.hasCanvas}
+                    title="Move active or checked layers inside canvas"
+                    className={`flex items-center gap-1.5 px-2 py-1 text-[11.5px] rounded-xs border disabled:opacity-40 cursor-pointer disabled:cursor-default whitespace-nowrap ${
+                      props.activeTool === 'move'
+                        ? 'bg-[#CCE4F7] dark:bg-[#2D4463] border-[#6BA8DE] dark:border-[#4F83CC] text-[#0E5AA7] dark:text-blue-300'
+                        : 'border-transparent hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] hover:border-[#A9D0F5] dark:hover:border-[#4B5563]'
+                    }`}
+                  >
+                    <Move className="w-3.5 h-3.5" />
+                    <span>Move</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={props.onCrop}
                     disabled={!props.hasCanvas || !props.hasSelection}
-                    className="flex items-center gap-1.5 px-2 py-0.5 text-[11.5px] rounded-xs hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] border border-transparent hover:border-[#A9D0F5] dark:hover:border-[#4B5563] disabled:opacity-40 cursor-pointer disabled:cursor-default whitespace-nowrap"
+                    className="flex items-center gap-1.5 px-2 py-1 text-[11.5px] rounded-xs hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] border border-transparent hover:border-[#A9D0F5] dark:hover:border-[#4B5563] disabled:opacity-40 cursor-pointer disabled:cursor-default whitespace-nowrap"
                   >
                     <Crop className="w-3.5 h-3.5" />
                     <span>Crop</span>
@@ -588,7 +609,7 @@ export function TopRibbon(props: TopRibbonProps) {
                     type="button"
                     onClick={() => props.onOpenModal('resize')}
                     disabled={!props.hasCanvas}
-                    className="flex items-center gap-1.5 px-2 py-0.5 text-[11.5px] rounded-xs hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] border border-transparent hover:border-[#A9D0F5] dark:hover:border-[#4B5563] disabled:opacity-40 cursor-pointer disabled:cursor-default whitespace-nowrap"
+                    className="flex items-center gap-1.5 px-2 py-1 text-[11.5px] rounded-xs hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] border border-transparent hover:border-[#A9D0F5] dark:hover:border-[#4B5563] disabled:opacity-40 cursor-pointer disabled:cursor-default whitespace-nowrap"
                     title="Resize (Ctrl+W)"
                   >
                     <Scaling className="w-3.5 h-3.5" />
@@ -600,7 +621,7 @@ export function TopRibbon(props: TopRibbonProps) {
                     type="button"
                     disabled={!props.hasCanvas}
                     onClick={() => toggleMenu('rotate')}
-                    className="flex items-center gap-1.5 px-2 py-0.5 text-[11.5px] rounded-xs hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] border border-transparent hover:border-[#A9D0F5] dark:hover:border-[#4B5563] disabled:opacity-40 cursor-pointer disabled:cursor-default whitespace-nowrap"
+                    className="flex items-center gap-1 px-2 py-1 text-[11.5px] rounded-xs hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] border border-transparent hover:border-[#A9D0F5] dark:hover:border-[#4B5563] disabled:opacity-40 cursor-pointer disabled:cursor-default whitespace-nowrap"
                   >
                     <RotateCw className="w-3.5 h-3.5" />
                     <span>Rotate</span>
@@ -616,7 +637,7 @@ export function TopRibbon(props: TopRibbonProps) {
             {/* 3. TOOLS GROUP */}
             <div className="flex flex-col justify-between px-2.5 border-r border-[#DADCE0] dark:border-[#343B46] shrink-0">
               <div className="flex items-center gap-2.5 h-[66px]">
-                <div className="grid grid-cols-3 grid-rows-2 gap-1">
+                <div className="grid grid-cols-4 grid-rows-2 gap-1">
                   {toolItems.map((tool) => (
                     <button
                       key={tool.id}

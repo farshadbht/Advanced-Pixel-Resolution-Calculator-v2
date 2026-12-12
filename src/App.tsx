@@ -10,6 +10,7 @@ import {
   EditorLayer,
   ExportFormat,
   HistorySnapshot,
+  ImagePlacementMode,
   LayerSnapshot,
   Point,
   RecentPicture,
@@ -53,7 +54,7 @@ import { SplashScreen } from './components/SplashScreen';
 import { TopRibbon } from './components/TopRibbon';
 import { FileMenuOverlay } from './components/FileMenuOverlay';
 import { EmptyWorkspace } from './components/EmptyWorkspace';
-import { CanvasWorkspace } from './components/CanvasWorkspace';
+import { CanvasWorkspace, TextInputState } from './components/CanvasWorkspace';
 import { HorizontalRuler, VerticalRuler } from './components/Rulers';
 import { ThumbnailWindow } from './components/ThumbnailWindow';
 import { StatusBar } from './components/StatusBar';
@@ -65,6 +66,10 @@ import { SelectByResolutionModal } from './components/modals/SelectByResolutionM
 import { RotateByDegreeModal } from './components/modals/RotateByDegreeModal';
 import { EditColorsModal } from './components/modals/EditColorsModal';
 import { ShortcutKeysModal } from './components/modals/ShortcutKeysModal';
+import {
+  ImagePlacementModal,
+  computePlacementBounds,
+} from './components/modals/ImagePlacementModal';
 
 const DEFAULT_WIDTH = 600;
 const DEFAULT_HEIGHT = 800;
@@ -179,8 +184,8 @@ export default function App() {
   const [scrollOffset, setScrollOffset] = useState({ left: 0, top: 0 });
   const [cursorPos, setCursorPos] = useState<Point | null>(null);
 
-  // Tools, Brushes, Shapes, Text & Colors
-  const [activeTool, setActiveTool] = useState<ActiveTool>('pencil');
+  // Tools, Brushes, Shapes, Text & Colors (Pan/Hand active by default)
+  const [activeTool, setActiveTool] = useState<ActiveTool>('pan');
   const [selectedShapeTool, setSelectedShapeTool] = useState<SelectionTool>('rect');
   const [activeBrush, setActiveBrush] = useState<BrushType>('standard');
   const [activeShapeId, setActiveShapeId] = useState<string>('rect');
@@ -202,7 +207,16 @@ export default function App() {
     strikethrough: false,
     backgroundMode: 'transparent',
   });
+  const [textInputState, setTextInputState] = useState<TextInputState | null>(null);
   const [editingTextLayerId, setEditingTextLayerId] = useState<string | null>(null);
+  const [lockedNotice, setLockedNotice] = useState<string | null>(null);
+  const [lockedTargetLayerId, setLockedTargetLayerId] = useState<string | null>(null);
+  const [pendingImagePlacement, setPendingImagePlacement] = useState<{
+    fileName: string;
+    dataUrl: string;
+    nativeWidth: number;
+    nativeHeight: number;
+  } | null>(null);
 
   // Selection, Clipboard, Layer Transforms & Preview
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
@@ -240,6 +254,20 @@ export default function App() {
 
   useEffect(() => {
     loadRecentPictures().then(setRecentPictures);
+  }, []);
+
+  useEffect(() => {
+    if (!lockedNotice) return;
+    const t = window.setTimeout(() => {
+      setLockedNotice(null);
+      setLockedTargetLayerId(null);
+    }, 3800);
+    return () => window.clearTimeout(t);
+  }, [lockedNotice]);
+
+  const triggerLockedNotice = useCallback((msg: string, layerId?: string) => {
+    setLockedNotice(msg);
+    setLockedTargetLayerId(layerId ?? null);
   }, []);
 
   const syncHistoryMeta = () => {
@@ -351,6 +379,10 @@ export default function App() {
       setPendingLayerTransformIds([]);
       setResolutionPreview(null);
       setFreeHandRotateActive(false);
+      setTextInputState(null);
+      setEditingTextLayerId(null);
+      setActiveTool('pan');
+      setActiveTab('home');
       setZoom(1);
       resetHistory(nextLayers, width, height, nextColorMode, nextTransparent, baseLayer.id);
       setRevision((r) => r + 1);
@@ -383,6 +415,10 @@ export default function App() {
       setPendingLayerTransformIds([]);
       setResolutionPreview(null);
       setFreeHandRotateActive(false);
+      setTextInputState(null);
+      setEditingTextLayerId(null);
+      setActiveTool('pan');
+      setActiveTab('home');
       setZoom(1);
       resetHistory(nextLayers, width, height, nextMode, nextTransparent, topId);
       setRevision((r) => r + 1);
@@ -391,7 +427,7 @@ export default function App() {
   );
 
   const loadImageAsProjectOrLayer = useCallback(
-    (dataUrl: string, loadedName: string, loadedPath?: string, asNewLayer = false) => {
+    (dataUrl: string, loadedName: string, loadedPath?: string) => {
       const img = new Image();
       img.onload = () => {
         const w = Math.max(1, img.naturalWidth || img.width);
@@ -402,40 +438,7 @@ export default function App() {
         imgCanvas.height = h;
         imgCanvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
 
-        if (asNewLayer && hasCanvas) {
-          const newLayer: EditorLayer = {
-            id: `layer-${Date.now()}-img`,
-            name: loadedName.replace(/\.[^.]+$/, '') || `Image ${layers.length}`,
-            kind: 'image',
-            canvas: imgCanvas,
-            x: Math.max(0, Math.round((canvasWidth - w) / 2)),
-            y: Math.max(0, Math.round((canvasHeight - h) / 2)),
-            width: w,
-            height: h,
-            rotationDeg: 0,
-            opacity: 1,
-            blendMode: 'normal',
-            visible: true,
-            locked: false,
-            checked: false,
-          };
-          transformBackupRef.current = {
-            layers: layersToSnapshots(layers),
-            isNewPlacement: true,
-          };
-          const idx = layers.findIndex((l) => l.id === activeLayerId);
-          const insertAt = idx >= 0 ? idx + 1 : layers.length;
-          const next = [...layers];
-          next.splice(insertAt, 0, newLayer);
-          setLayers(next);
-          setActiveLayerId(newLayer.id);
-          setPendingLayerTransformIds([newLayer.id]);
-          setIsDirty(true);
-          setRevision((r) => r + 1);
-          return;
-        }
-
-        // Open as full project (base Canvas unlocked so direct edits/selections work)
+        // Open as full project
         const baseLayer: EditorLayer = {
           id: `layer-${Date.now()}-canvas`,
           name: 'Canvas',
@@ -456,43 +459,99 @@ export default function App() {
       };
       img.src = dataUrl;
     },
-    [hasCanvas, layers, activeLayerId, canvasWidth, canvasHeight, loadProjectDocument]
+    [loadProjectDocument]
   );
 
-  // Ensure writable unlocked layer for Pencil / Brush / Fill / Eraser
+  // Open Load Image Placement Mode dialog (Original size / Fit / Fill / Stretch)
+  const openImagePlacementPrompt = useCallback(
+    (dataUrl: string, loadedName: string) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = Math.max(1, img.naturalWidth || img.width);
+        const h = Math.max(1, img.naturalHeight || img.height);
+        if (!hasCanvas) {
+          createBlankCanvas(DEFAULT_WIDTH, DEFAULT_HEIGHT, unit, colorMode, true);
+        }
+        setPendingImagePlacement({
+          fileName: loadedName,
+          dataUrl,
+          nativeWidth: w,
+          nativeHeight: h,
+        });
+      };
+      img.src = dataUrl;
+    },
+    [hasCanvas, createBlankCanvas, unit, colorMode]
+  );
+
+  const handleConfirmImagePlacement = useCallback(
+    (mode: ImagePlacementMode) => {
+      if (!pendingImagePlacement) return;
+      const { dataUrl, fileName: imgName, nativeWidth, nativeHeight } = pendingImagePlacement;
+      const bounds = computePlacementBounds(
+        mode,
+        nativeWidth,
+        nativeHeight,
+        canvasWidth,
+        canvasHeight
+      );
+      const img = new Image();
+      img.onload = () => {
+        const imgCanvas = document.createElement('canvas');
+        imgCanvas.width = bounds.width;
+        imgCanvas.height = bounds.height;
+        const ictx = imgCanvas.getContext('2d')!;
+        ictx.imageSmoothingEnabled = true;
+        ictx.imageSmoothingQuality = 'high';
+        ictx.drawImage(img, 0, 0, bounds.width, bounds.height);
+
+        const newLayer: EditorLayer = {
+          id: `layer-${Date.now()}-img`,
+          name: imgName.replace(/\.[^.]+$/, '') || `Image ${layers.length}`,
+          kind: 'image',
+          canvas: imgCanvas,
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+          rotationDeg: 0,
+          opacity: 1,
+          blendMode: 'normal',
+          visible: true,
+          locked: false,
+          checked: false,
+        };
+
+        transformBackupRef.current = {
+          layers: layersToSnapshots(layers),
+          isNewPlacement: true,
+        };
+        const idx = layers.findIndex((l) => l.id === activeLayerId);
+        const insertAt = idx >= 0 ? idx + 1 : layers.length;
+        const next = [...layers];
+        next.splice(insertAt, 0, newLayer);
+        setLayers(next);
+        setActiveLayerId(newLayer.id);
+        setPendingLayerTransformIds([newLayer.id]);
+        setPendingImagePlacement(null);
+        setIsDirty(true);
+        setRevision((r) => r + 1);
+      };
+      img.src = dataUrl;
+    },
+    [pendingImagePlacement, canvasWidth, canvasHeight, layers, activeLayerId]
+  );
+
+  // Strict layer lock check: locked layers are strictly immutable
   const handleEnsureDrawableLayer = useCallback((): EditorLayer | null => {
     if (!activeLayer) return null;
     if (!activeLayer.locked) return activeLayer;
-
-    // If only base Canvas exists and is locked by default, automatically add "Layer 1" above it
-    if (layers.length === 1 && activeLayer.kind === 'canvas') {
-      const c = document.createElement('canvas');
-      c.width = canvasWidth;
-      c.height = canvasHeight;
-      const newLayer: EditorLayer = {
-        id: `layer-${Date.now()}-draw`,
-        name: 'Layer 1',
-        kind: 'raster',
-        canvas: c,
-        x: 0,
-        y: 0,
-        width: canvasWidth,
-        height: canvasHeight,
-        rotationDeg: 0,
-        opacity: 1,
-        blendMode: 'normal',
-        visible: true,
-        locked: false,
-        checked: false,
-      };
-      const next = [...layers, newLayer];
-      setLayers(next);
-      setActiveLayerId(newLayer.id);
-      return newLayer;
-    }
-
+    triggerLockedNotice(
+      `Layer "${activeLayer.name}" is locked — unlock it in Layers or add a new layer to edit.`,
+      activeLayer.id
+    );
     return null;
-  }, [activeLayer, layers, canvasWidth, canvasHeight]);
+  }, [activeLayer, triggerLockedNotice]);
 
   // Save pre-selection snapshot whenever a new selection starts
   const handleSetSelection = useCallback(
@@ -510,6 +569,13 @@ export default function App() {
     const target = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
     if (!target) {
       setActiveSelection(null);
+      return;
+    }
+    if (target.locked) {
+      triggerLockedNotice(
+        `Layer "${target.name}" is locked — unlock it in Layers before applying changes.`,
+        target.id
+      );
       return;
     }
 
@@ -731,8 +797,7 @@ export default function App() {
       loadImageAsProjectOrLayer(
         res.dataUrl,
         res.fileName || 'Opened Image.png',
-        res.filePath,
-        false
+        res.filePath
       );
     }
   }, [loadProjectDocument, loadImageAsProjectOrLayer]);
@@ -760,15 +825,14 @@ export default function App() {
             loadImageAsProjectOrLayer(
               res.dataUrl,
               res.fileName || item.fileName,
-              res.filePath,
-              false
+              res.filePath
             );
             return;
           }
         }
       }
       if (item.dataUrl) {
-        loadImageAsProjectOrLayer(item.dataUrl, item.fileName, item.filePath, false);
+        loadImageAsProjectOrLayer(item.dataUrl, item.fileName, item.filePath);
       } else {
         handleOpenFile();
       }
@@ -799,12 +863,12 @@ export default function App() {
       const reader = new FileReader();
       reader.onload = () => {
         if (typeof reader.result === 'string') {
-          loadImageAsProjectOrLayer(reader.result, file.name, undefined, hasCanvas);
+          openImagePlacementPrompt(reader.result, file.name);
         }
       };
       reader.readAsDataURL(file);
     },
-    [hasCanvas, loadProjectDocument, loadImageAsProjectOrLayer]
+    [loadProjectDocument, openImagePlacementPrompt]
   );
 
   const getCompositedCanvas = useCallback(
@@ -1001,6 +1065,16 @@ export default function App() {
     if (layers.length <= 1) return;
     const checkedIds = layers.filter((l) => l.checked).map((l) => l.id);
     const removeIds = checkedIds.length > 0 ? checkedIds : [activeLayerId];
+    const lockedTarget = layers.find(
+      (l) => removeIds.includes(l.id) && l.locked
+    );
+    if (lockedTarget) {
+      triggerLockedNotice(
+        `Layer "${lockedTarget.name}" is locked and cannot be deleted — unlock it in Layers first.`,
+        lockedTarget.id
+      );
+      return;
+    }
     const remaining = layers.filter((l) => !removeIds.includes(l.id));
     if (remaining.length === 0) return;
     const nextActive = remaining[remaining.length - 1].id;
@@ -1299,9 +1373,16 @@ export default function App() {
     }
   };
 
-  // Selection & Clipboard Operations
+  // Selection & Clipboard Operations (Strictly blocked on locked layers)
   const handleSelectAll = useCallback(() => {
     if (!hasCanvas || !activeLayer) return;
+    if (activeLayer.locked) {
+      triggerLockedNotice(
+        `Layer "${activeLayer.name}" is locked — unlock it in Layers before selecting or modifying pixels.`,
+        activeLayer.id
+      );
+      return;
+    }
     if (activeSelection) commitActiveSelection();
     selectionBackupRef.current = layersToSnapshots(layers);
     const ctx = activeLayer.canvas.getContext('2d')!;
@@ -1342,6 +1423,7 @@ export default function App() {
   }, [
     hasCanvas,
     activeLayer,
+    triggerLockedNotice,
     activeSelection,
     commitActiveSelection,
     layers,
@@ -1356,6 +1438,13 @@ export default function App() {
 
   const handleInvertSelection = useCallback(() => {
     if (!hasCanvas || !activeSelection || !activeLayer) return;
+    if (activeLayer.locked) {
+      triggerLockedNotice(
+        `Layer "${activeLayer.name}" is locked — unlock it in Layers before modifying selection.`,
+        activeLayer.id
+      );
+      return;
+    }
     const ctx = activeLayer.canvas.getContext('2d')!;
     const w = activeLayer.canvas.width;
     const h = activeLayer.canvas.height;
@@ -1483,6 +1572,44 @@ export default function App() {
       return;
     }
     if (activeSelection) commitActiveSelection();
+
+    // If active layer is locked, insert pasted pixels on a new independent layer above it
+    if (activeLayer?.locked) {
+      const pastedCanvas = document.createElement('canvas');
+      pastedCanvas.width = clipboardBuffer.width;
+      pastedCanvas.height = clipboardBuffer.height;
+      pastedCanvas.getContext('2d')!.putImageData(clipboardBuffer, 0, 0);
+      const newLayer: EditorLayer = {
+        id: `layer-${Date.now()}-paste`,
+        name: `Pasted ${layers.length}`,
+        kind: 'image',
+        canvas: pastedCanvas,
+        x: 0,
+        y: 0,
+        width: clipboardBuffer.width,
+        height: clipboardBuffer.height,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        visible: true,
+        locked: false,
+        checked: false,
+      };
+      transformBackupRef.current = {
+        layers: layersToSnapshots(layers),
+        isNewPlacement: true,
+      };
+      const idx = layers.findIndex((l) => l.id === activeLayerId);
+      const next = [...layers];
+      next.splice(idx >= 0 ? idx + 1 : next.length, 0, newLayer);
+      setLayers(next);
+      setActiveLayerId(newLayer.id);
+      setPendingLayerTransformIds([newLayer.id]);
+      setIsDirty(true);
+      setRevision((r) => r + 1);
+      return;
+    }
+
     const targetId = activeLayer?.id || layers[0]?.id || '';
     selectionBackupRef.current = layersToSnapshots(layers);
     setActiveSelection({
@@ -1513,23 +1640,30 @@ export default function App() {
     commitActiveSelection,
     activeLayer,
     layers,
+    activeLayerId,
     transparentSelection,
   ]);
 
   const handlePasteFromFile = useCallback(async () => {
     const res = await openImageWithBridge();
     if (res.canceled || !res.dataUrl) return;
-    loadImageAsProjectOrLayer(
+    openImagePlacementPrompt(
       res.dataUrl,
-      res.fileName || 'Inserted Image.png',
-      res.filePath,
-      true
+      res.fileName || 'Inserted Image.png'
     );
-  }, [loadImageAsProjectOrLayer]);
+  }, [openImagePlacementPrompt]);
 
-  // Crop, Selection-Aware Resize & Rotate
+  // Crop, Selection-Aware Resize & Rotate (Strictly enforce layer locks)
   const handleCrop = useCallback(() => {
     if (!activeSelection) return;
+    const lockedLayer = layers.find((l) => l.locked);
+    if (lockedLayer) {
+      triggerLockedNotice(
+        `Layer "${lockedLayer.name}" is locked — unlock it in Layers before cropping.`,
+        lockedLayer.id
+      );
+      return;
+    }
     const nw = Math.max(1, Math.round(activeSelection.displayWidth));
     const nh = Math.max(1, Math.round(activeSelection.displayHeight));
     const off = document.createElement('canvas');
@@ -1577,7 +1711,7 @@ export default function App() {
     setIsDirty(true);
     pushHistorySnapshot(nextLayers, nw, nh, colorMode, transparentCanvas, croppedLayer.id);
     setRevision((r) => r + 1);
-  }, [activeSelection, transparentCanvas, color2, colorMode, pushHistorySnapshot]);
+  }, [activeSelection, layers, triggerLockedNotice, transparentCanvas, color2, colorMode, pushHistorySnapshot]);
 
   const applyCanvasOrSelectionResize = useCallback(
     (targetW: number, targetH: number, mode: ResizeFitMode = 'stretch') => {
@@ -1603,6 +1737,19 @@ export default function App() {
         });
         setRevision((r) => r + 1);
         return;
+      }
+
+      if (!activeSelection) {
+        const lockedLayer = activeLayer?.locked
+          ? activeLayer
+          : layers.find((l) => l.locked);
+        if (lockedLayer) {
+          triggerLockedNotice(
+            `Cannot resize while layer "${lockedLayer.name}" is locked — unlock it in Layers first.`,
+            lockedLayer.id
+          );
+          return;
+        }
       }
 
       const sx = targetW / Math.max(1, canvasWidth);
@@ -1652,6 +1799,8 @@ export default function App() {
     },
     [
       activeSelection,
+      activeLayer,
+      triggerLockedNotice,
       canvasWidth,
       canvasHeight,
       layers,
@@ -1663,9 +1812,44 @@ export default function App() {
     ]
   );
 
+  const handleOpenResizeModal = useCallback(() => {
+    if (!hasCanvas) return;
+    if (activeSelection) {
+      const selLayer = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+      if (selLayer?.locked) {
+        triggerLockedNotice(
+          `Layer "${selLayer.name}" is locked — unlock it in Layers before resizing.`,
+          selLayer.id
+        );
+        return;
+      }
+      setActiveModal('resize');
+      return;
+    }
+    const lockedLayer = activeLayer?.locked
+      ? activeLayer
+      : layers.find((l) => l.locked);
+    if (lockedLayer) {
+      triggerLockedNotice(
+        `Layer "${lockedLayer.name}" is locked — unlock it in Layers before resizing the canvas.`,
+        lockedLayer.id
+      );
+      return;
+    }
+    setActiveModal('resize');
+  }, [hasCanvas, activeSelection, activeLayer, layers, triggerLockedNotice]);
+
   const rotateByExactAngle = useCallback(
     (deg: number) => {
       if (activeSelection) {
+        const selLayer = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+        if (selLayer?.locked) {
+          triggerLockedNotice(
+            `Layer "${selLayer.name}" is locked — unlock it in Layers before rotating.`,
+            selLayer.id
+          );
+          return;
+        }
         setActiveSelection({
           ...activeSelection,
           rotationDeg: activeSelection.rotationDeg + deg,
@@ -1674,14 +1858,34 @@ export default function App() {
         return;
       }
       if (pendingLayerTransformIds.length > 0) {
+        const targets = layers.filter((l) => pendingLayerTransformIds.includes(l.id));
+        const lockedTarget = targets.find((l) => l.locked);
+        if (lockedTarget) {
+          triggerLockedNotice(
+            `Layer "${lockedTarget.name}" is locked — unlock it in Layers before rotating.`,
+            lockedTarget.id
+          );
+          return;
+        }
         setLayers((prev) =>
           prev.map((l) =>
-            pendingLayerTransformIds.includes(l.id)
+            pendingLayerTransformIds.includes(l.id) && !l.locked
               ? { ...l, rotationDeg: l.rotationDeg + deg }
               : l
           )
         );
         setRevision((r) => r + 1);
+        return;
+      }
+
+      const lockedLayer = activeLayer?.locked
+        ? activeLayer
+        : layers.find((l) => l.locked);
+      if (lockedLayer) {
+        triggerLockedNotice(
+          `Layer "${lockedLayer.name}" is locked — unlock it in Layers before rotating the canvas.`,
+          lockedLayer.id
+        );
         return;
       }
 
@@ -1736,6 +1940,8 @@ export default function App() {
     },
     [
       activeSelection,
+      activeLayer,
+      triggerLockedNotice,
       pendingLayerTransformIds,
       canvasWidth,
       canvasHeight,
@@ -1750,6 +1956,14 @@ export default function App() {
   const flipCanvasOrSelection = useCallback(
     (axis: 'horizontal' | 'vertical') => {
       if (activeSelection) {
+        const selLayer = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+        if (selLayer?.locked) {
+          triggerLockedNotice(
+            `Layer "${selLayer.name}" is locked — unlock it in Layers before flipping.`,
+            selLayer.id
+          );
+          return;
+        }
         const off = document.createElement('canvas');
         off.width = activeSelection.width;
         off.height = activeSelection.height;
@@ -1771,6 +1985,17 @@ export default function App() {
           imageData: octx.getImageData(0, 0, off.width, off.height),
         });
         setRevision((r) => r + 1);
+        return;
+      }
+
+      const lockedLayer = activeLayer?.locked
+        ? activeLayer
+        : layers.find((l) => l.locked);
+      if (lockedLayer) {
+        triggerLockedNotice(
+          `Layer "${lockedLayer.name}" is locked — unlock it in Layers before flipping.`,
+          lockedLayer.id
+        );
         return;
       }
 
@@ -1806,6 +2031,8 @@ export default function App() {
     },
     [
       activeSelection,
+      activeLayer,
+      triggerLockedNotice,
       layers,
       canvasWidth,
       canvasHeight,
@@ -1819,7 +2046,14 @@ export default function App() {
   const handleEnableFreeHandRotate = useCallback(() => {
     if (!hasCanvas) return;
     if (!activeSelection && pendingLayerTransformIds.length === 0) {
-      if (activeLayer && !activeLayer.locked && activeLayer.kind !== 'canvas') {
+      if (!activeLayer || activeLayer.locked) {
+        triggerLockedNotice(
+          `Layer "${activeLayer?.name || 'Canvas'}" is locked — unlock it in Layers before rotating.`,
+          activeLayer?.id
+        );
+        return;
+      }
+      if (activeLayer.kind !== 'canvas') {
         transformBackupRef.current = {
           layers: layersToSnapshots(layers),
           isNewPlacement: false,
@@ -1830,7 +2064,15 @@ export default function App() {
       }
     }
     setFreeHandRotateActive(true);
-  }, [hasCanvas, activeSelection, pendingLayerTransformIds, activeLayer, layers, handleSelectAll]);
+  }, [
+    hasCanvas,
+    activeSelection,
+    pendingLayerTransformIds,
+    activeLayer,
+    triggerLockedNotice,
+    layers,
+    handleSelectAll,
+  ]);
 
   // Select by Resolution workflow
   const handleConfirmSelectByResolution = useCallback(
@@ -1893,34 +2135,35 @@ export default function App() {
 
   const handleCommitResolutionPreview = useCallback(() => {
     if (!resolutionPreview || !activeLayer) return;
+    if (activeLayer.locked) {
+      triggerLockedNotice(
+        `Layer "${activeLayer.name}" is locked — unlock it in Layers before extracting a selection.`,
+        activeLayer.id
+      );
+      return;
+    }
     const { x, y, width, height } = resolutionPreview;
     selectionBackupRef.current = layersToSnapshots(layers);
 
-    // Extract from active unlocked layer (or composite if base layer is locked)
-    const targetLayer = !activeLayer.locked
-      ? activeLayer
-      : layers.find((l) => !l.locked) || activeLayer;
-    const ctx = targetLayer.canvas.getContext('2d')!;
-    const lx = Math.max(0, Math.round(x - targetLayer.x));
-    const ly = Math.max(0, Math.round(y - targetLayer.y));
-    const maxW = Math.max(1, Math.min(width, targetLayer.canvas.width - lx));
-    const maxH = Math.max(1, Math.min(height, targetLayer.canvas.height - ly));
+    const ctx = activeLayer.canvas.getContext('2d')!;
+    const lx = Math.max(0, Math.round(x - activeLayer.x));
+    const ly = Math.max(0, Math.round(y - activeLayer.y));
+    const maxW = Math.max(1, Math.min(width, activeLayer.canvas.width - lx));
+    const maxH = Math.max(1, Math.min(height, activeLayer.canvas.height - ly));
     const imageData = ctx.getImageData(lx, ly, maxW, maxH);
 
-    if (!targetLayer.locked) {
-      if (transparentCanvas || targetLayer.kind !== 'canvas') {
-        ctx.clearRect(lx, ly, maxW, maxH);
-      } else {
-        ctx.fillStyle = resolveBaseHexColor(color2);
-        ctx.fillRect(lx, ly, maxW, maxH);
-      }
+    if (transparentCanvas || activeLayer.kind !== 'canvas') {
+      ctx.clearRect(lx, ly, maxW, maxH);
+    } else {
+      ctx.fillStyle = resolveBaseHexColor(color2);
+      ctx.fillRect(lx, ly, maxW, maxH);
     }
 
     setActiveSelection({
       id: Date.now(),
-      layerId: targetLayer.id,
-      x: targetLayer.x + lx,
-      y: targetLayer.y + ly,
+      layerId: activeLayer.id,
+      x: activeLayer.x + lx,
+      y: activeLayer.y + ly,
       width: maxW,
       height: maxH,
       displayWidth: maxW,
@@ -1938,12 +2181,13 @@ export default function App() {
       canvasHeight,
       colorMode,
       transparentCanvas,
-      targetLayer.id
+      activeLayer.id
     );
     setRevision((r) => r + 1);
   }, [
     resolutionPreview,
     activeLayer,
+    triggerLockedNotice,
     layers,
     transparentCanvas,
     color2,
@@ -2123,7 +2367,7 @@ export default function App() {
           setActiveModal('canvasProperties');
         } else if (key === 'w') {
           e.preventDefault();
-          if (hasCanvas) setActiveModal('resize');
+          handleOpenResizeModal();
         } else if (key === 'r') {
           e.preventDefault();
           setShowRulers((v) => !v);
@@ -2152,6 +2396,7 @@ export default function App() {
     handleDeleteSelection,
     handleToggleFullscreen,
     handleOpenFile,
+    handleOpenResizeModal,
     handleSave,
     handleUndo,
     handleRedo,
@@ -2301,9 +2546,81 @@ export default function App() {
         onSelectTool={(t) => {
           if (activeSelection && t !== activeTool) commitActiveSelection();
           if (pendingLayerTransformIds.length > 0 && t !== activeTool) commitLayerTransform();
+          if (t !== 'text' && textInputState) {
+            if (textInputState.value.trim()) {
+              handleCommitTextLayer(
+                textInputState.x,
+                textInputState.y,
+                textInputState.value,
+                textInputState.editingLayerId
+              );
+            }
+            setTextInputState(null);
+            setEditingTextLayerId(null);
+          }
+
           setActiveTool(t);
-          if (t === 'text') setActiveTab('text');
-          else if (activeTab === 'text') setActiveTab('home');
+          if (t === 'text') {
+            setActiveTab('text');
+            if (activeLayer?.kind === 'text' && activeLayer.textMeta) {
+              if (activeLayer.locked) {
+                triggerLockedNotice(
+                  `Layer "${activeLayer.name}" is locked — opening a new editable text box instead.`,
+                  activeLayer.id
+                );
+                setEditingTextLayerId(null);
+                setTextInputState({
+                  x: Math.min(48, Math.round(canvasWidth * 0.1)),
+                  y: Math.min(48, Math.round(canvasHeight * 0.1)),
+                  value: '',
+                });
+              } else {
+                setEditingTextLayerId(activeLayer.id);
+                setTextStyle({
+                  fontFamily: activeLayer.textMeta.fontFamily,
+                  fontSize: activeLayer.textMeta.fontSize,
+                  bold: activeLayer.textMeta.bold,
+                  italic: activeLayer.textMeta.italic,
+                  underline: activeLayer.textMeta.underline,
+                  strikethrough: activeLayer.textMeta.strikethrough,
+                  backgroundMode: activeLayer.textMeta.backgroundMode,
+                });
+                setColor1(activeLayer.textMeta.color1);
+                setColor2(activeLayer.textMeta.color2);
+                setTextInputState({
+                  x: activeLayer.x,
+                  y: activeLayer.y,
+                  value: activeLayer.textMeta.content,
+                  editingLayerId: activeLayer.id,
+                });
+              }
+            } else {
+              setEditingTextLayerId(null);
+              setTextInputState({
+                x: Math.min(48, Math.round(canvasWidth * 0.1)),
+                y: Math.min(48, Math.round(canvasHeight * 0.1)),
+                value: '',
+              });
+            }
+          } else {
+            if (activeTab === 'text') setActiveTab('home');
+            if (t === 'move' && hasCanvas) {
+              const checkedTargets = layers.filter((l) => l.checked);
+              const targets =
+                checkedTargets.length > 0
+                  ? checkedTargets
+                  : activeLayer
+                  ? [activeLayer]
+                  : [];
+              const lockedTarget = targets.find((l) => l.locked);
+              if (lockedTarget) {
+                triggerLockedNotice(
+                  `Layer "${lockedTarget.name}" is locked — unlock it in Layers before moving.`,
+                  lockedTarget.id
+                );
+              }
+            }
+          }
         }}
         onSelectShape={(shape) => {
           if (activeSelection) commitActiveSelection();
@@ -2315,7 +2632,10 @@ export default function App() {
         onInvertSelection={handleInvertSelection}
         onDeleteSelection={handleDeleteSelection}
         onToggleTransparentSelection={() => setTransparentSelection((v) => !v)}
-        onOpenModal={(m) => setActiveModal(m)}
+        onOpenModal={(m) => {
+          if (m === 'resize') handleOpenResizeModal();
+          else setActiveModal(m);
+        }}
         onCrop={handleCrop}
         onFreeHandRotate={handleEnableFreeHandRotate}
         onRotateRight90={() => rotateByExactAngle(90)}
@@ -2350,8 +2670,40 @@ export default function App() {
         onActiveColorSlotChange={setActiveColorSlot}
         onPickPaletteColor={(val, forceSlot) => {
           const target = forceSlot ?? activeColorSlot;
+          const nextC1 = target === 1 ? val : color1;
+          const nextC2 = target === 2 ? val : color2;
           if (target === 1) setColor1(val);
           else setColor2(val);
+
+          if (
+            activeTab === 'text' &&
+            activeLayer?.kind === 'text' &&
+            activeLayer.textMeta &&
+            !activeLayer.locked
+          ) {
+            const nextMeta: TextMeta = {
+              ...activeLayer.textMeta,
+              ...textStyle,
+              color1: nextC1,
+              color2: nextC2,
+            };
+            const rendered = renderTextMetaToCanvas(nextMeta);
+            setLayers((prev) =>
+              prev.map((l) =>
+                l.id === activeLayer.id
+                  ? {
+                      ...l,
+                      canvas: rendered,
+                      width: rendered.width,
+                      height: rendered.height,
+                      textMeta: nextMeta,
+                    }
+                  : l
+              )
+            );
+            setIsDirty(true);
+            setRevision((r) => r + 1);
+          }
         }}
         onLoadPictureLayer={handlePasteFromFile}
         layers={layers}
@@ -2469,20 +2821,42 @@ export default function App() {
                 freeHandRotateActive={freeHandRotateActive}
                 resolutionPreview={resolutionPreview}
                 textStyle={textStyle}
+                textInputState={textInputState}
+                onChangeTextInputState={setTextInputState}
+                lockedNotice={lockedNotice}
+                onShowLockedNotice={(msg) => triggerLockedNotice(msg, activeLayer?.id)}
+                onClearLockedNotice={() => {
+                  setLockedNotice(null);
+                  setLockedTargetLayerId(null);
+                }}
                 onCursorMove={setCursorPos}
                 onScrollChange={(left, top) => setScrollOffset({ left, top })}
                 onLayerMutated={handleLayerMutated}
                 onEnsureDrawableLayer={handleEnsureDrawableLayer}
                 onUnlockActiveLayer={() => {
-                  if (activeLayer?.locked) handleToggleLayerLock(activeLayer.id);
+                  const targetId =
+                    lockedTargetLayerId ||
+                    (activeLayer?.locked ? activeLayer.id : layers.find((l) => l.locked)?.id);
+                  if (targetId) handleToggleLayerLock(targetId);
                 }}
                 onSetSelection={handleSetSelection}
                 onCommitSelection={commitActiveSelection}
                 onCancelSelection={cancelActiveSelection}
                 onCreateShapeLayer={handleCreateShapeLayer}
+                onStartMoveLayers={(targetIds) => {
+                  if (pendingLayerTransformIds.length === 0) {
+                    transformBackupRef.current = {
+                      layers: layersToSnapshots(layers),
+                      isNewPlacement: false,
+                    };
+                    setPendingLayerTransformIds(targetIds);
+                  }
+                }}
                 onUpdateTransformLayers={(updater, targetIds) => {
                   setLayers((prev) =>
-                    prev.map((l) => (targetIds.includes(l.id) ? updater(l) : l))
+                    prev.map((l) =>
+                      targetIds.includes(l.id) && !l.locked ? updater(l) : l
+                    )
                   );
                   setRevision((r) => r + 1);
                 }}
@@ -2683,6 +3057,19 @@ export default function App() {
 
       {activeModal === 'shortcutKeys' && (
         <ShortcutKeysModal onClose={() => setActiveModal(null)} />
+      )}
+
+      {pendingImagePlacement && (
+        <ImagePlacementModal
+          fileName={pendingImagePlacement.fileName}
+          dataUrl={pendingImagePlacement.dataUrl}
+          nativeWidth={pendingImagePlacement.nativeWidth}
+          nativeHeight={pendingImagePlacement.nativeHeight}
+          canvasWidth={canvasWidth}
+          canvasHeight={canvasHeight}
+          onConfirm={handleConfirmImagePlacement}
+          onClose={() => setPendingImagePlacement(null)}
+        />
       )}
     </div>
   );

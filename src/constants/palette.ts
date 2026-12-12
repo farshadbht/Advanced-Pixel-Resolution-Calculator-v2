@@ -270,8 +270,14 @@ export const BW_PATTERN_SWATCHES: BwPatternDef[] = [
 const patternDataUrlCache = new Map<string, string>();
 const patternCanvasCache = new Map<string, HTMLCanvasElement>();
 
-export function getBwPatternCanvas(patternId: string): HTMLCanvasElement {
-  const cached = patternCanvasCache.get(patternId);
+export function getPatternScaleFromPenSize(penSize: number): number {
+  return Math.max(1, Math.min(8, Math.round((penSize || 1) / 2)));
+}
+
+export function getBwPatternCanvas(patternId: string, scale = 1): HTMLCanvasElement {
+  const safeScale = Math.max(1, Math.min(8, Math.round(scale)));
+  const cacheKey = `${patternId}@${safeScale}`;
+  const cached = patternCanvasCache.get(cacheKey);
   if (cached) return cached;
 
   const def =
@@ -279,35 +285,38 @@ export function getBwPatternCanvas(patternId: string): HTMLCanvasElement {
     BW_PATTERN_SWATCHES[0];
 
   const c = document.createElement('canvas');
-  c.width = 8;
-  c.height = 8;
+  c.width = 8 * safeScale;
+  c.height = 8 * safeScale;
   const ctx = c.getContext('2d')!;
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 8; x++) {
       ctx.fillStyle = def.rows[y][x] === 1 ? '#000000' : '#FFFFFF';
-      ctx.fillRect(x, y, 1, 1);
+      ctx.fillRect(x * safeScale, y * safeScale, safeScale, safeScale);
     }
   }
-  patternCanvasCache.set(patternId, c);
+  patternCanvasCache.set(cacheKey, c);
   return c;
 }
 
-export function getBwPatternCssBackground(value: string): string {
+export function getBwPatternCssBackground(value: string, scale = 1): string {
   if (!value.startsWith('pattern:')) return value;
-  const cached = patternDataUrlCache.get(value);
+  const safeScale = Math.max(1, Math.min(8, Math.round(scale)));
+  const cacheKey = `${value}@${safeScale}`;
+  const cached = patternDataUrlCache.get(cacheKey);
   if (cached) return `url(${cached})`;
-  const c = getBwPatternCanvas(value);
+  const c = getBwPatternCanvas(value, safeScale);
   const url = c.toDataURL();
-  patternDataUrlCache.set(value, url);
+  patternDataUrlCache.set(cacheKey, url);
   return `url(${url})`;
 }
 
 export function resolveCanvasFillStyle(
   ctx: CanvasRenderingContext2D,
-  colorOrPattern: string
+  colorOrPattern: string,
+  scale = 1
 ): string | CanvasPattern {
   if (colorOrPattern.startsWith('pattern:')) {
-    const pCanvas = getBwPatternCanvas(colorOrPattern);
+    const pCanvas = getBwPatternCanvas(colorOrPattern, scale);
     return ctx.createPattern(pCanvas, 'repeat') || '#000000';
   }
   return colorOrPattern;
@@ -335,7 +344,7 @@ export const SHORTCUT_KEYS_LIST: ShortcutEntry[] = [
   { keys: 'Ctrl + X', action: 'Cut the active selection', category: 'Clipboard' },
   { keys: 'Ctrl + C', action: 'Copy the active selection', category: 'Clipboard' },
   { keys: 'Ctrl + V', action: 'Paste from clipboard', category: 'Clipboard' },
-  { keys: 'Ctrl + A', action: 'Select the active layer bounds', category: 'Selection' },
+  { keys: 'Ctrl + A', action: 'Select the active unlocked layer bounds', category: 'Selection' },
   { keys: 'Delete', action: 'Delete active selection (transparent on alpha canvas)', category: 'Selection' },
   { keys: 'Enter', action: 'Commit selection, transform, shape, text, or preview', category: 'Transforms' },
   { keys: 'Esc', action: 'Cancel preview, active transform, or close menu', category: 'Transforms' },

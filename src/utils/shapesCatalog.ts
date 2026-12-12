@@ -1,5 +1,9 @@
 import { TextureStyle } from '../types/editor';
-import { resolveBaseHexColor, resolveCanvasFillStyle } from '../constants/palette';
+import {
+  getPatternScaleFromPenSize,
+  resolveBaseHexColor,
+  resolveCanvasFillStyle,
+} from '../constants/palette';
 
 export interface ShapeDefinition {
   id: string;
@@ -539,7 +543,8 @@ function applyTextureStyle(
   mode: 'fill' | 'stroke',
   strokeWidth: number
 ): void {
-  const resolved = resolveCanvasFillStyle(ctx, colorOrPattern);
+  const patternScale = getPatternScaleFromPenSize(strokeWidth);
+  const resolved = resolveCanvasFillStyle(ctx, colorOrPattern, patternScale);
   const baseHex = resolveBaseHexColor(colorOrPattern);
 
   if (mode === 'fill') {

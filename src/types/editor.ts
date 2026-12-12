@@ -3,6 +3,8 @@ export type ThemeMode = 'light' | 'dark';
 export type RibbonTab = 'home' | 'view' | 'text';
 
 export type DrawTool =
+  | 'pan'
+  | 'move'
   | 'pencil'
   | 'brush'
   | 'fill'
@@ -20,6 +22,8 @@ export type SelectionTool =
   | 'resolution';
 
 export type ActiveTool = DrawTool | SelectionTool;
+
+export type ImagePlacementMode = 'original' | 'fit' | 'fill' | 'stretch';
 
 export type BrushType =
   | 'standard'
