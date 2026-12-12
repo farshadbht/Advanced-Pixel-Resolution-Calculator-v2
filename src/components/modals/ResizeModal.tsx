@@ -2,7 +2,9 @@ import { useState } from 'react';
 import { PaintModalShell } from '../PaintModalShell';
 
 interface ResizeModalProps {
-  isSelectionResize: boolean;
+  resizeScope?: 'canvas' | 'selection' | 'layer';
+  targetLabel?: string;
+  isSelectionResize?: boolean;
   currentWidth: number;
   currentHeight: number;
   onApply: (newWidth: number, newHeight: number) => void;
@@ -10,12 +12,15 @@ interface ResizeModalProps {
 }
 
 export function ResizeModal({
+  resizeScope,
+  targetLabel,
   isSelectionResize,
   currentWidth,
   currentHeight,
   onApply,
   onClose,
 }: ResizeModalProps) {
+  const effectiveScope = resizeScope ?? (isSelectionResize ? 'selection' : 'canvas');
   const [mode, setMode] = useState<'percentage' | 'pixels'>('percentage');
   const [horizPct, setHorizPct] = useState<number>(100);
   const [vertPct, setVertPct] = useState<number>(100);
@@ -80,17 +85,30 @@ export function ResizeModal({
     onApply(Math.min(16384, targetW), Math.min(16384, targetH));
   };
 
+  const modalTitle =
+    effectiveScope === 'selection'
+      ? 'Resize Selection'
+      : effectiveScope === 'layer'
+      ? 'Resize Layer'
+      : 'Resize Canvas';
+
   return (
     <PaintModalShell
-      title={isSelectionResize ? 'Resize Selection' : 'Resize Canvas'}
+      title={modalTitle}
       onClose={onClose}
       widthClass="w-[330px]"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
-        {isSelectionResize && (
+        {effectiveScope === 'selection' && (
           <div className="px-2.5 py-1.5 bg-[#E5F1FB] dark:bg-[#253549] border border-[#90C2EE] dark:border-[#3B6998] text-[11.5px]">
             Active selection detected ({currentWidth} × {currentHeight}px). Only
             the selected area will be resized.
+          </div>
+        )}
+        {effectiveScope === 'layer' && (
+          <div className="px-2.5 py-1.5 bg-[#E5F1FB] dark:bg-[#253549] border border-[#90C2EE] dark:border-[#3B6998] text-[11.5px]">
+            Target layer{targetLabel ? ` (${targetLabel})` : ''}: {currentWidth} ×{' '}
+            {currentHeight}px. Canvas dimensions will remain unchanged.
           </div>
         )}
 

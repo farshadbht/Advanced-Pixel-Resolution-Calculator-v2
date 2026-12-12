@@ -73,6 +73,7 @@ interface CanvasWorkspaceProps {
   onLayerMutated: (pushHistory: boolean) => void;
   onEnsureDrawableLayer: () => EditorLayer | null;
   onUnlockActiveLayer: () => void;
+  onBeginSelectionBackup: () => void;
   onSetSelection: (sel: ActiveSelection | null) => void;
   onCommitSelection: () => void;
   onCancelSelection: () => void;
@@ -122,6 +123,43 @@ function snapRotationDeg(rawDeg: number, fineMode: boolean): number {
   return Math.round(deg / 15) * 15;
 }
 
+function canvasPointToLayerPixel(pt: Point, layer: EditorLayer): Point | null {
+  const bufW = layer.canvas.width;
+  const bufH = layer.canvas.height;
+  const dispW = Math.max(1, layer.width);
+  const dispH = Math.max(1, layer.height);
+  if (bufW < 1 || bufH < 1) return null;
+
+  const degWrapped = ((layer.rotationDeg % 360) + 360) % 360;
+  const isZeroRot = degWrapped < 0.001 || degWrapped > 359.999;
+
+  if (isZeroRot && dispW === bufW && dispH === bufH) {
+    const lx = Math.floor(pt.x - layer.x);
+    const ly = Math.floor(pt.y - layer.y);
+    if (lx < 0 || ly < 0 || lx >= bufW || ly >= bufH) return null;
+    return { x: lx, y: ly };
+  }
+
+  const cx = layer.x + dispW / 2;
+  const cy = layer.y + dispH / 2;
+  const px = pt.x + 0.5 - cx;
+  const py = pt.y + 0.5 - cy;
+  const rad = (-layer.rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const localX = px * cos - py * sin + dispW / 2;
+  const localY = px * sin + py * cos + dispH / 2;
+
+  if (localX < 0 || localY < 0 || localX >= dispW || localY >= dispH) {
+    return null;
+  }
+
+  const lx = Math.floor((localX / dispW) * bufW);
+  const ly = Math.floor((localY / dispH) * bufH);
+  if (lx < 0 || ly < 0 || lx >= bufW || ly >= bufH) return null;
+  return { x: lx, y: ly };
+}
+
 export function CanvasWorkspace({
   layers,
   activeLayerId,
@@ -157,6 +195,7 @@ export function CanvasWorkspace({
   onLayerMutated,
   onEnsureDrawableLayer,
   onUnlockActiveLayer,
+  onBeginSelectionBackup,
   onSetSelection,
   onCommitSelection,
   onCancelSelection,
@@ -500,24 +539,40 @@ export function CanvasWorkspace({
     }
     if (rect.width < 1 || rect.height < 1) return;
 
-    const lctx = activeLayer.canvas.getContext('2d')!;
-    // Convert canvas coords into layer-local coords
-    const lx = Math.max(0, Math.round(rect.x - activeLayer.x));
-    const ly = Math.max(0, Math.round(rect.y - activeLayer.y));
-    const maxW = Math.min(rect.width, activeLayer.canvas.width - lx);
-    const maxH = Math.min(rect.height, activeLayer.canvas.height - ly);
+    // Exact intersection between selection rect and active layer bounds
+    const startX = Math.max(activeLayer.x, rect.x);
+    const startY = Math.max(activeLayer.y, rect.y);
+    const endX = Math.min(activeLayer.x + activeLayer.canvas.width, rect.x + rect.width);
+    const endY = Math.min(activeLayer.y + activeLayer.canvas.height, rect.y + rect.height);
+    const lx = Math.round(startX - activeLayer.x);
+    const ly = Math.round(startY - activeLayer.y);
+    const maxW = Math.round(endX - startX);
+    const maxH = Math.round(endY - startY);
     if (maxW < 1 || maxH < 1) return;
 
+    // Snapshot pre-selection layer state BEFORE lifting/clearing pixels so Esc restores intact
+    onBeginSelectionBackup();
+
+    const lctx = activeLayer.canvas.getContext('2d')!;
     const imageData = lctx.getImageData(lx, ly, maxW, maxH);
     const shouldClearTransparent =
       transparentCanvas || activeLayer.kind !== 'canvas';
 
+    const maskOffsetX = Math.max(0, Math.round(startX - rect.x));
+    const maskOffsetY = Math.max(0, Math.round(startY - rect.y));
     let clippedMask = mask;
-    if (mask && (maxW !== rect.width || maxH !== rect.height)) {
+    if (
+      mask &&
+      (maxW !== rect.width ||
+        maxH !== rect.height ||
+        maskOffsetX !== 0 ||
+        maskOffsetY !== 0)
+    ) {
       clippedMask = new Uint8Array(maxW * maxH);
       for (let y = 0; y < maxH; y++) {
         for (let x = 0; x < maxW; x++) {
-          clippedMask[y * maxW + x] = mask[y * rect.width + x];
+          clippedMask[y * maxW + x] =
+            mask[(y + maskOffsetY) * rect.width + (x + maskOffsetX)];
         }
       }
     }
@@ -569,7 +624,7 @@ export function CanvasWorkspace({
       rotationDeg: 0,
       transparent: transparentSelection,
     });
-    onLayerMutated(true);
+    onLayerMutated(false);
   };
 
   const commitTextOverlay = () => {
@@ -812,6 +867,7 @@ export function CanvasWorkspace({
         return;
       } else {
         onCommitLayerTransform();
+        return;
       }
     }
 
@@ -874,35 +930,28 @@ export function CanvasWorkspace({
     if (activeTool === 'fill') {
       const targetLayer = onEnsureDrawableLayer();
       if (!targetLayer) return;
+      const localPt = canvasPointToLayerPixel(pt, targetLayer);
+      if (!localPt) return;
       const lctx = targetLayer.canvas.getContext('2d')!;
-      const lx = Math.round(pt.x - targetLayer.x);
-      const ly = Math.round(pt.y - targetLayer.y);
+      const imgData = lctx.getImageData(
+        0,
+        0,
+        targetLayer.canvas.width,
+        targetLayer.canvas.height
+      );
+      const fillCol = e.button === 2 ? color2 : color1;
       if (
-        lx >= 0 &&
-        ly >= 0 &&
-        lx < targetLayer.canvas.width &&
-        ly < targetLayer.canvas.height
+        floodFillImageData(
+          imgData,
+          localPt.x,
+          localPt.y,
+          fillCol,
+          tolerance,
+          getPatternScaleFromPenSize(penSize)
+        )
       ) {
-        const imgData = lctx.getImageData(
-          0,
-          0,
-          targetLayer.canvas.width,
-          targetLayer.canvas.height
-        );
-        const fillCol = e.button === 2 ? color2 : color1;
-        if (
-          floodFillImageData(
-            imgData,
-            lx,
-            ly,
-            fillCol,
-            tolerance,
-            getPatternScaleFromPenSize(penSize)
-          )
-        ) {
-          lctx.putImageData(imgData, 0, 0);
-          onLayerMutated(true);
-        }
+        lctx.putImageData(imgData, 0, 0);
+        onLayerMutated(true);
       }
       return;
     }
@@ -1018,16 +1067,16 @@ export function CanvasWorkspace({
 
     if (activeTool === 'wand') {
       if (!activeLayer) return;
+      const localPt = canvasPointToLayerPixel(pt, activeLayer);
+      if (!localPt) return;
       const lctx = activeLayer.canvas.getContext('2d')!;
-      const lx = Math.max(0, Math.min(activeLayer.canvas.width - 1, Math.round(pt.x - activeLayer.x)));
-      const ly = Math.max(0, Math.min(activeLayer.canvas.height - 1, Math.round(pt.y - activeLayer.y)));
       const imgData = lctx.getImageData(
         0,
         0,
         activeLayer.canvas.width,
         activeLayer.canvas.height
       );
-      const res = magicWandMask(imgData, lx, ly, tolerance);
+      const res = magicWandMask(imgData, localPt.x, localPt.y, tolerance);
       if (res) {
         extractRectSelection(
           {

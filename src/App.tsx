@@ -32,6 +32,7 @@ import {
   resizeCanvasContent,
 } from './utils/canvasAlgorithms';
 import {
+  bakeLayerToWorkingBuffer,
   compositeLayersToCanvas,
   parsePsdBufferToProject,
   renderTextMetaToCanvas,
@@ -501,8 +502,7 @@ export default function App() {
         imgCanvas.width = bounds.width;
         imgCanvas.height = bounds.height;
         const ictx = imgCanvas.getContext('2d')!;
-        ictx.imageSmoothingEnabled = true;
-        ictx.imageSmoothingQuality = 'high';
+        ictx.imageSmoothingEnabled = false;
         ictx.drawImage(img, 0, 0, bounds.width, bounds.height);
 
         const newLayer: EditorLayer = {
@@ -553,15 +553,22 @@ export default function App() {
     return null;
   }, [activeLayer, triggerLockedNotice]);
 
-  // Save pre-selection snapshot whenever a new selection starts
+  // Capture pre-selection snapshot BEFORE pixels are lifted/cleared from a layer
+  const handleBeginSelectionBackup = useCallback(() => {
+    if (!selectionBackupRef.current) {
+      selectionBackupRef.current = layersToSnapshots(layers);
+    }
+  }, [layers]);
+
+  // Save pre-selection snapshot if none has been captured yet
   const handleSetSelection = useCallback(
     (sel: ActiveSelection | null) => {
-      if (sel && !activeSelection) {
+      if (sel && !selectionBackupRef.current) {
         selectionBackupRef.current = layersToSnapshots(layers);
       }
       setActiveSelection(sel);
     },
-    [activeSelection, layers]
+    [layers]
   );
 
   const commitActiveSelection = useCallback(() => {
@@ -664,12 +671,17 @@ export default function App() {
 
   const commitLayerTransform = useCallback(() => {
     if (pendingLayerTransformIds.length === 0) return;
+    const idSet = new Set(pendingLayerTransformIds);
+    const nextLayers = layers.map((l) =>
+      idSet.has(l.id) && !l.locked ? bakeLayerToWorkingBuffer(l) : l
+    );
     transformBackupRef.current = null;
+    setLayers(nextLayers);
     setPendingLayerTransformIds([]);
     setFreeHandRotateActive(false);
     setIsDirty(true);
     pushHistorySnapshot(
-      layers,
+      nextLayers,
       canvasWidth,
       canvasHeight,
       colorMode,
@@ -1432,14 +1444,6 @@ export default function App() {
       rotationDeg: 0,
       transparent: transparentSelection,
     });
-    pushHistorySnapshot(
-      layers,
-      canvasWidth,
-      canvasHeight,
-      colorMode,
-      transparentCanvas,
-      activeLayer.id
-    );
     setRevision((r) => r + 1);
   }, [
     hasCanvas,
@@ -1451,10 +1455,6 @@ export default function App() {
     transparentCanvas,
     color2,
     transparentSelection,
-    pushHistorySnapshot,
-    canvasWidth,
-    canvasHeight,
-    colorMode,
   ]);
 
   const handleInvertSelection = useCallback(() => {
@@ -1550,6 +1550,14 @@ export default function App() {
 
   const handleDeleteSelection = useCallback(() => {
     if (!activeSelection) return;
+    const target = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+    if (target?.locked) {
+      triggerLockedNotice(
+        `Layer "${target.name}" is locked — unlock it in Layers before deleting pixels.`,
+        target.id
+      );
+      return;
+    }
     selectionBackupRef.current = null;
     setActiveSelection(null);
     setFreeHandRotateActive(false);
@@ -1558,6 +1566,8 @@ export default function App() {
     setRevision((r) => r + 1);
   }, [
     activeSelection,
+    activeLayer,
+    triggerLockedNotice,
     pushHistorySnapshot,
     layers,
     canvasWidth,
@@ -1570,21 +1580,43 @@ export default function App() {
   const handleCopy = useCallback(() => {
     if (!activeSelection) return;
     const off = document.createElement('canvas');
-    off.width = Math.round(activeSelection.displayWidth);
-    off.height = Math.round(activeSelection.displayHeight);
+    off.width = Math.max(1, Math.round(activeSelection.displayWidth));
+    off.height = Math.max(1, Math.round(activeSelection.displayHeight));
     const tmp = document.createElement('canvas');
     tmp.width = activeSelection.width;
     tmp.height = activeSelection.height;
-    tmp.getContext('2d')!.putImageData(activeSelection.imageData, 0, 0);
-    off.getContext('2d')!.drawImage(tmp, 0, 0, off.width, off.height);
-    setClipboardBuffer(off.getContext('2d')!.getImageData(0, 0, off.width, off.height));
+    const imgCopy = new ImageData(
+      new Uint8ClampedArray(activeSelection.imageData.data),
+      activeSelection.width,
+      activeSelection.height
+    );
+    if (activeSelection.mask) {
+      for (let i = 0; i < activeSelection.mask.length; i++) {
+        if (activeSelection.mask[i] === 0) {
+          imgCopy.data[i * 4 + 3] = 0;
+        }
+      }
+    }
+    tmp.getContext('2d')!.putImageData(imgCopy, 0, 0);
+    const octx = off.getContext('2d')!;
+    octx.imageSmoothingEnabled = false;
+    octx.drawImage(tmp, 0, 0, off.width, off.height);
+    setClipboardBuffer(octx.getImageData(0, 0, off.width, off.height));
   }, [activeSelection]);
 
   const handleCut = useCallback(() => {
     if (!activeSelection) return;
+    const target = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+    if (target?.locked) {
+      triggerLockedNotice(
+        `Layer "${target.name}" is locked — unlock it in Layers before cutting pixels.`,
+        target.id
+      );
+      return;
+    }
     handleCopy();
     handleDeleteSelection();
-  }, [activeSelection, handleCopy, handleDeleteSelection]);
+  }, [activeSelection, layers, activeLayer, triggerLockedNotice, handleCopy, handleDeleteSelection]);
 
   const handlePaste = useCallback(() => {
     if (!clipboardBuffer) return;
@@ -1734,43 +1766,99 @@ export default function App() {
     setRevision((r) => r + 1);
   }, [activeSelection, layers, triggerLockedNotice, transparentCanvas, color2, colorMode, pushHistorySnapshot]);
 
-  const applyCanvasOrSelectionResize = useCallback(
-    (targetW: number, targetH: number, mode: ResizeFitMode = 'stretch') => {
-      // Selection-aware Resize: resize ONLY selected pixels without altering canvas size!
-      if (activeSelection) {
-        const resampled = resampleSelectionData(
-          activeSelection.imageData,
-          targetW,
-          targetH,
-          activeSelection.mask
-        );
-        setActiveSelection({
-          ...activeSelection,
-          width: targetW,
-          height: targetH,
-          displayWidth: targetW,
-          displayHeight: targetH,
-          imageData: resampled.imageData,
-          mask: resampled.mask,
-          contourPath: resampled.mask
-            ? traceMaskContourSvgPath(resampled.mask, targetW, targetH, 1)
-            : undefined,
-        });
-        setRevision((r) => r + 1);
-        return;
-      }
+  const resolveResizeTarget = useCallback(() => {
+    if (activeSelection) {
+      const selLayer = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+      return {
+        scope: 'selection' as const,
+        targetLayers: selLayer ? [selLayer] : [],
+        lockedTarget: selLayer?.locked ? selLayer : null,
+        bounds: {
+          x: activeSelection.x,
+          y: activeSelection.y,
+          width: Math.max(1, Math.round(activeSelection.displayWidth)),
+          height: Math.max(1, Math.round(activeSelection.displayHeight)),
+        },
+        targetLabel: selLayer?.name,
+      };
+    }
 
-      if (!activeSelection) {
-        const lockedLayer = activeLayer?.locked
-          ? activeLayer
-          : layers.find((l) => l.locked);
-        if (lockedLayer) {
-          triggerLockedNotice(
-            `Cannot resize while layer "${lockedLayer.name}" is locked — unlock it in Layers first.`,
-            lockedLayer.id
-          );
-          return;
-        }
+    const checkedLayers = layers.filter((l) => l.checked);
+    const pendingTargets =
+      pendingLayerTransformIds.length > 0
+        ? layers.filter((l) => pendingLayerTransformIds.includes(l.id))
+        : [];
+    const targetLayers =
+      pendingTargets.length > 0
+        ? pendingTargets
+        : checkedLayers.length > 0
+        ? checkedLayers
+        : activeLayer
+        ? [activeLayer]
+        : [];
+
+    const isCanvasTarget =
+      pendingTargets.length === 0 &&
+      checkedLayers.length === 0 &&
+      activeLayer?.kind === 'canvas';
+
+    if (isCanvasTarget) {
+      const canvasLayer =
+        targetLayers[0] || layers.find((l) => l.kind === 'canvas') || activeLayer;
+      return {
+        scope: 'canvas' as const,
+        targetLayers: canvasLayer ? [canvasLayer] : [],
+        lockedTarget: canvasLayer?.locked ? canvasLayer : null,
+        bounds: { x: 0, y: 0, width: canvasWidth, height: canvasHeight },
+        targetLabel: canvasLayer?.name || 'Canvas',
+      };
+    }
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const l of targetLayers) {
+      minX = Math.min(minX, l.x);
+      minY = Math.min(minY, l.y);
+      maxX = Math.max(maxX, l.x + l.width);
+      maxY = Math.max(maxY, l.y + l.height);
+    }
+    const width = Number.isFinite(minX) ? Math.max(1, Math.round(maxX - minX)) : canvasWidth;
+    const height = Number.isFinite(minY) ? Math.max(1, Math.round(maxY - minY)) : canvasHeight;
+    const lockedTarget = targetLayers.find((l) => l.locked) || null;
+
+    return {
+      scope: 'layer' as const,
+      targetLayers,
+      lockedTarget,
+      bounds: {
+        x: Number.isFinite(minX) ? minX : 0,
+        y: Number.isFinite(minY) ? minY : 0,
+        width,
+        height,
+      },
+      targetLabel:
+        targetLayers.length === 1 ? targetLayers[0].name : `${targetLayers.length} layers`,
+    };
+  }, [
+    activeSelection,
+    layers,
+    activeLayer,
+    pendingLayerTransformIds,
+    canvasWidth,
+    canvasHeight,
+  ]);
+
+  const applyFullCanvasResize = useCallback(
+    (targetW: number, targetH: number, mode: ResizeFitMode = 'stretch') => {
+      const lockedLayer = layers.find((l) => l.locked);
+      if (lockedLayer) {
+        triggerLockedNotice(
+          `Cannot resize canvas while layer "${lockedLayer.name}" is locked — unlock it in Layers first.`,
+          lockedLayer.id
+        );
+        return;
       }
 
       const sx = targetW / Math.max(1, canvasWidth);
@@ -1795,13 +1883,13 @@ export default function App() {
         }
         const nw = Math.max(1, Math.round(l.width * sx));
         const nh = Math.max(1, Math.round(l.height * sy));
-        return {
+        return bakeLayerToWorkingBuffer({
           ...l,
           x: Math.round(l.x * sx),
           y: Math.round(l.y * sy),
           width: nw,
           height: nh,
-        };
+        });
       });
 
       setLayers(nextLayers);
@@ -1819,12 +1907,170 @@ export default function App() {
       setRevision((r) => r + 1);
     },
     [
-      activeSelection,
-      activeLayer,
+      layers,
       triggerLockedNotice,
       canvasWidth,
       canvasHeight,
+      transparentCanvas,
+      color2,
+      colorMode,
+      activeLayerId,
+      pushHistorySnapshot,
+    ]
+  );
+
+  const applyCanvasOrSelectionResize = useCallback(
+    (targetW: number, targetH: number, mode: ResizeFitMode = 'stretch') => {
+      const resolved = resolveResizeTarget();
+
+      // Selection-aware Resize: resize ONLY selected pixels without altering canvas size
+      if (resolved.scope === 'selection' && activeSelection) {
+        if (resolved.lockedTarget) {
+          triggerLockedNotice(
+            `Layer "${resolved.lockedTarget.name}" is locked — unlock it in Layers before resizing.`,
+            resolved.lockedTarget.id
+          );
+          return;
+        }
+        const resampled = resampleSelectionData(
+          activeSelection.imageData,
+          targetW,
+          targetH,
+          activeSelection.mask
+        );
+        setActiveSelection({
+          ...activeSelection,
+          width: targetW,
+          height: targetH,
+          displayWidth: targetW,
+          displayHeight: targetH,
+          imageData: resampled.imageData,
+          mask: resampled.mask,
+          contourPath: resampled.mask
+            ? traceMaskContourSvgPath(resampled.mask, targetW, targetH, 1)
+            : undefined,
+        });
+        setRevision((r) => r + 1);
+        return;
+      }
+
+      if (resolved.lockedTarget) {
+        triggerLockedNotice(
+          `Cannot resize while layer "${resolved.lockedTarget.name}" is locked — unlock it in Layers first.`,
+          resolved.lockedTarget.id
+        );
+        return;
+      }
+
+      // Layer-scoped Resize: scale & bake ONLY targeted non-Canvas layer(s), keeping Canvas dimensions intact
+      if (resolved.scope === 'layer') {
+        const targetIds = new Set(resolved.targetLayers.map((l) => l.id));
+        const sx = targetW / Math.max(1, resolved.bounds.width);
+        const sy = targetH / Math.max(1, resolved.bounds.height);
+        const nextLayers = layers.map((l) => {
+          if (!targetIds.has(l.id) || l.locked) return l;
+          const nx = Math.round(resolved.bounds.x + (l.x - resolved.bounds.x) * sx);
+          const ny = Math.round(resolved.bounds.y + (l.y - resolved.bounds.y) * sy);
+          const nw = Math.max(1, Math.round(l.width * sx));
+          const nh = Math.max(1, Math.round(l.height * sy));
+          if (l.kind === 'text') {
+            const scaledCanvas = resizeCanvasContent(l.canvas, nw, nh, 'stretch', null);
+            return {
+              ...l,
+              canvas: scaledCanvas,
+              x: nx,
+              y: ny,
+              width: nw,
+              height: nh,
+              rotationDeg: 0,
+              textMeta: l.textMeta
+                ? {
+                    ...l.textMeta,
+                    fontSize: Math.max(8, Math.round(l.textMeta.fontSize * sy)),
+                  }
+                : undefined,
+            };
+          }
+          return bakeLayerToWorkingBuffer({
+            ...l,
+            x: nx,
+            y: ny,
+            width: nw,
+            height: nh,
+          });
+        });
+
+        transformBackupRef.current = null;
+        setLayers(nextLayers);
+        setPendingLayerTransformIds([]);
+        setFreeHandRotateActive(false);
+        setIsDirty(true);
+        pushHistorySnapshot(
+          nextLayers,
+          canvasWidth,
+          canvasHeight,
+          colorMode,
+          transparentCanvas,
+          activeLayerId
+        );
+        setRevision((r) => r + 1);
+        return;
+      }
+
+      // Canvas-scoped Resize: Canvas itself is targeted and unlocked
+      const sx = targetW / Math.max(1, canvasWidth);
+      const sy = targetH / Math.max(1, canvasHeight);
+      const nextLayers = layers.map((l) => {
+        if (l.locked) return l;
+        if (l.kind === 'canvas') {
+          const resized = resizeCanvasContent(
+            l.canvas,
+            targetW,
+            targetH,
+            mode,
+            transparentCanvas ? null : resolveBaseHexColor(color2)
+          );
+          return {
+            ...l,
+            canvas: resized,
+            x: 0,
+            y: 0,
+            width: targetW,
+            height: targetH,
+          };
+        }
+        const nw = Math.max(1, Math.round(l.width * sx));
+        const nh = Math.max(1, Math.round(l.height * sy));
+        return bakeLayerToWorkingBuffer({
+          ...l,
+          x: Math.round(l.x * sx),
+          y: Math.round(l.y * sy),
+          width: nw,
+          height: nh,
+        });
+      });
+
+      setLayers(nextLayers);
+      setCanvasWidth(targetW);
+      setCanvasHeight(targetH);
+      setIsDirty(true);
+      pushHistorySnapshot(
+        nextLayers,
+        targetW,
+        targetH,
+        colorMode,
+        transparentCanvas,
+        activeLayerId
+      );
+      setRevision((r) => r + 1);
+    },
+    [
+      resolveResizeTarget,
+      activeSelection,
+      triggerLockedNotice,
       layers,
+      canvasWidth,
+      canvasHeight,
       transparentCanvas,
       color2,
       colorMode,
@@ -1835,30 +2081,18 @@ export default function App() {
 
   const handleOpenResizeModal = useCallback(() => {
     if (!hasCanvas) return;
-    if (activeSelection) {
-      const selLayer = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
-      if (selLayer?.locked) {
-        triggerLockedNotice(
-          `Layer "${selLayer.name}" is locked — unlock it in Layers before resizing.`,
-          selLayer.id
-        );
-        return;
-      }
-      setActiveModal('resize');
-      return;
-    }
-    const lockedLayer = activeLayer?.locked
-      ? activeLayer
-      : layers.find((l) => l.locked);
-    if (lockedLayer) {
+    const resolved = resolveResizeTarget();
+    if (resolved.lockedTarget) {
+      const targetWord =
+        resolved.scope === 'canvas' ? 'resizing the canvas' : 'resizing';
       triggerLockedNotice(
-        `Layer "${lockedLayer.name}" is locked — unlock it in Layers before resizing the canvas.`,
-        lockedLayer.id
+        `Layer "${resolved.lockedTarget.name}" is locked — unlock it in Layers before ${targetWord}.`,
+        resolved.lockedTarget.id
       );
       return;
     }
     setActiveModal('resize');
-  }, [hasCanvas, activeSelection, activeLayer, layers, triggerLockedNotice]);
+  }, [hasCanvas, resolveResizeTarget, triggerLockedNotice]);
 
   const rotateByExactAngle = useCallback(
     (deg: number) => {
@@ -1878,6 +2112,11 @@ export default function App() {
         setRevision((r) => r + 1);
         return;
       }
+
+      const rad = (deg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+
       if (pendingLayerTransformIds.length > 0) {
         const targets = layers.filter((l) => pendingLayerTransformIds.includes(l.id));
         const lockedTarget = targets.find((l) => l.locked);
@@ -1888,20 +2127,102 @@ export default function App() {
           );
           return;
         }
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const t of targets) {
+          minX = Math.min(minX, t.x);
+          minY = Math.min(minY, t.y);
+          maxX = Math.max(maxX, t.x + t.width);
+          maxY = Math.max(maxY, t.y + t.height);
+        }
+        const gcx = (minX + maxX) / 2;
+        const gcy = (minY + maxY) / 2;
+        const idSet = new Set(targets.map((t) => t.id));
         setLayers((prev) =>
-          prev.map((l) =>
-            pendingLayerTransformIds.includes(l.id) && !l.locked
-              ? { ...l, rotationDeg: l.rotationDeg + deg }
-              : l
-          )
+          prev.map((l) => {
+            if (!idSet.has(l.id) || l.locked) return l;
+            const dx = l.x + l.width / 2 - gcx;
+            const dy = l.y + l.height / 2 - gcy;
+            const ncx = gcx + dx * cos - dy * sin;
+            const ncy = gcy + dx * sin + dy * cos;
+            return {
+              ...l,
+              x: Math.round(ncx - l.width / 2),
+              y: Math.round(ncy - l.height / 2),
+              rotationDeg: l.rotationDeg + deg,
+            };
+          })
         );
         setRevision((r) => r + 1);
         return;
       }
 
-      const lockedLayer = activeLayer?.locked
-        ? activeLayer
-        : layers.find((l) => l.locked);
+      const checkedLayers = layers.filter((l) => l.checked);
+      const isCanvasTarget = checkedLayers.length === 0 && activeLayer?.kind === 'canvas';
+
+      // Target-scoped layer(s) rotation without flattening stack or resizing Canvas
+      if (!isCanvasTarget) {
+        const targets =
+          checkedLayers.length > 0 ? checkedLayers : activeLayer ? [activeLayer] : [];
+        const lockedTarget = targets.find((l) => l.locked);
+        if (lockedTarget) {
+          triggerLockedNotice(
+            `Layer "${lockedTarget.name}" is locked — unlock it in Layers before rotating.`,
+            lockedTarget.id
+          );
+          return;
+        }
+        if (targets.length === 0) return;
+
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const t of targets) {
+          minX = Math.min(minX, t.x);
+          minY = Math.min(minY, t.y);
+          maxX = Math.max(maxX, t.x + t.width);
+          maxY = Math.max(maxY, t.y + t.height);
+        }
+        const gcx = (minX + maxX) / 2;
+        const gcy = (minY + maxY) / 2;
+        const targetIds = new Set(targets.map((t) => t.id));
+
+        const nextLayers = layers.map((l) => {
+          if (!targetIds.has(l.id)) return l;
+          const dx = l.x + l.width / 2 - gcx;
+          const dy = l.y + l.height / 2 - gcy;
+          const ncx = gcx + dx * cos - dy * sin;
+          const ncy = gcy + dx * sin + dy * cos;
+          const updated = {
+            ...l,
+            x: Math.round(ncx - l.width / 2),
+            y: Math.round(ncy - l.height / 2),
+            rotationDeg: l.rotationDeg + deg,
+          };
+          return l.kind === 'image' || l.kind === 'shape' || l.kind === 'raster'
+            ? bakeLayerToWorkingBuffer(updated)
+            : updated;
+        });
+
+        setLayers(nextLayers);
+        setIsDirty(true);
+        pushHistorySnapshot(
+          nextLayers,
+          canvasWidth,
+          canvasHeight,
+          colorMode,
+          transparentCanvas,
+          activeLayerId
+        );
+        setRevision((r) => r + 1);
+        return;
+      }
+
+      // Canvas-level rotation across all layers WITHOUT flattening the layer stack
+      const lockedLayer = layers.find((l) => l.locked);
       if (lockedLayer) {
         triggerLockedNotice(
           `Layer "${lockedLayer.name}" is locked — unlock it in Layers before rotating the canvas.`,
@@ -1910,53 +2231,72 @@ export default function App() {
         return;
       }
 
-      const rad = (deg * Math.PI) / 180;
-      const absCos = Math.abs(Math.cos(rad));
-      const absSin = Math.abs(Math.sin(rad));
+      const absCos = Math.abs(cos);
+      const absSin = Math.abs(sin);
       const newW = Math.max(1, Math.round(canvasWidth * absCos + canvasHeight * absSin));
       const newH = Math.max(1, Math.round(canvasWidth * absSin + canvasHeight * absCos));
+      const oldCx = canvasWidth / 2;
+      const oldCy = canvasHeight / 2;
+      const newCx = newW / 2;
+      const newCy = newH / 2;
 
-      const comp = compositeLayersToCanvas(
-        canvasWidth,
-        canvasHeight,
-        layers,
-        transparentCanvas ? undefined : resolveBaseHexColor(color2)
-      );
-      const out = document.createElement('canvas');
-      out.width = newW;
-      out.height = newH;
-      const octx = out.getContext('2d')!;
-      if (!transparentCanvas) {
-        octx.fillStyle = resolveBaseHexColor(color2);
-        octx.fillRect(0, 0, newW, newH);
-      }
-      octx.translate(newW / 2, newH / 2);
-      octx.rotate(rad);
-      octx.drawImage(comp, -canvasWidth / 2, -canvasHeight / 2);
+      const nextLayers = layers.map((l) => {
+        if (l.kind === 'canvas') {
+          const out = document.createElement('canvas');
+          out.width = newW;
+          out.height = newH;
+          const octx = out.getContext('2d')!;
+          octx.imageSmoothingEnabled = false;
+          if (!transparentCanvas) {
+            octx.fillStyle = resolveBaseHexColor(color2);
+            octx.fillRect(0, 0, newW, newH);
+          }
+          octx.translate(newCx, newCy);
+          octx.rotate(rad);
+          octx.drawImage(
+            l.canvas,
+            -l.width / 2 + (l.x + l.width / 2 - oldCx),
+            -l.height / 2 + (l.y + l.height / 2 - oldCy),
+            l.width,
+            l.height
+          );
+          return {
+            ...l,
+            canvas: out,
+            x: 0,
+            y: 0,
+            width: newW,
+            height: newH,
+            rotationDeg: 0,
+          };
+        }
+        const dx = l.x + l.width / 2 - oldCx;
+        const dy = l.y + l.height / 2 - oldCy;
+        const ncx = newCx + dx * cos - dy * sin;
+        const ncy = newCy + dx * sin + dy * cos;
+        const updated = {
+          ...l,
+          x: Math.round(ncx - l.width / 2),
+          y: Math.round(ncy - l.height / 2),
+          rotationDeg: l.rotationDeg + deg,
+        };
+        return l.kind === 'image' || l.kind === 'shape' || l.kind === 'raster'
+          ? bakeLayerToWorkingBuffer(updated)
+          : updated;
+      });
 
-      const rotatedLayer: EditorLayer = {
-        id: `layer-${Date.now()}-rot`,
-        name: 'Canvas',
-        kind: 'canvas',
-        canvas: out,
-        x: 0,
-        y: 0,
-        width: newW,
-        height: newH,
-        rotationDeg: 0,
-        opacity: 1,
-        blendMode: 'normal',
-        visible: true,
-        locked: false,
-        checked: false,
-      };
-      const next = [rotatedLayer];
-      setLayers(next);
-      setActiveLayerId(rotatedLayer.id);
+      setLayers(nextLayers);
       setCanvasWidth(newW);
       setCanvasHeight(newH);
       setIsDirty(true);
-      pushHistorySnapshot(next, newW, newH, colorMode, transparentCanvas, rotatedLayer.id);
+      pushHistorySnapshot(
+        nextLayers,
+        newW,
+        newH,
+        colorMode,
+        transparentCanvas,
+        activeLayerId
+      );
       setRevision((r) => r + 1);
     },
     [
@@ -1970,6 +2310,7 @@ export default function App() {
       transparentCanvas,
       color2,
       colorMode,
+      activeLayerId,
       pushHistorySnapshot,
     ]
   );
@@ -2001,17 +2342,55 @@ export default function App() {
         octx.scale(axis === 'horizontal' ? -1 : 1, axis === 'vertical' ? -1 : 1);
         octx.drawImage(tmp, 0, 0);
         octx.restore();
+
+        let flippedMask = activeSelection.mask;
+        let flippedContour = activeSelection.contourPath;
+        if (activeSelection.mask) {
+          const w = activeSelection.width;
+          const h = activeSelection.height;
+          const nextMask = new Uint8Array(w * h);
+          for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+              const sx = axis === 'horizontal' ? w - 1 - x : x;
+              const sy = axis === 'vertical' ? h - 1 - y : y;
+              nextMask[y * w + x] = activeSelection.mask[sy * w + sx];
+            }
+          }
+          flippedMask = nextMask;
+          flippedContour = traceMaskContourSvgPath(nextMask, w, h, 1);
+        }
+
         setActiveSelection({
           ...activeSelection,
           imageData: octx.getImageData(0, 0, off.width, off.height),
+          mask: flippedMask,
+          contourPath: flippedContour,
         });
         setRevision((r) => r + 1);
         return;
       }
 
-      const lockedLayer = activeLayer?.locked
-        ? activeLayer
-        : layers.find((l) => l.locked);
+      const checkedLayers = layers.filter((l) => l.checked);
+      const pendingTargets =
+        pendingLayerTransformIds.length > 0
+          ? layers.filter((l) => pendingLayerTransformIds.includes(l.id))
+          : [];
+      const targets =
+        pendingTargets.length > 0
+          ? pendingTargets
+          : checkedLayers.length > 0
+          ? checkedLayers
+          : activeLayer
+          ? [activeLayer]
+          : [];
+      const isCanvasTarget =
+        pendingTargets.length === 0 &&
+        checkedLayers.length === 0 &&
+        activeLayer?.kind === 'canvas';
+
+      const lockedLayer = isCanvasTarget
+        ? layers.find((l) => l.locked)
+        : targets.find((l) => l.locked);
       if (lockedLayer) {
         triggerLockedNotice(
           `Layer "${lockedLayer.name}" is locked — unlock it in Layers before flipping.`,
@@ -2020,11 +2399,33 @@ export default function App() {
         return;
       }
 
+      let boundMinX = 0;
+      let boundMaxX = canvasWidth;
+      let boundMinY = 0;
+      let boundMaxY = canvasHeight;
+
+      if (!isCanvasTarget) {
+        if (targets.length === 0) return;
+        boundMinX = Infinity;
+        boundMinY = Infinity;
+        boundMaxX = -Infinity;
+        boundMaxY = -Infinity;
+        for (const t of targets) {
+          boundMinX = Math.min(boundMinX, t.x);
+          boundMinY = Math.min(boundMinY, t.y);
+          boundMaxX = Math.max(boundMaxX, t.x + t.width);
+          boundMaxY = Math.max(boundMaxY, t.y + t.height);
+        }
+      }
+
+      const targetIds = new Set(targets.map((t) => t.id));
       const nextLayers = layers.map((l) => {
+        if (!isCanvasTarget && !targetIds.has(l.id)) return l;
         const off = document.createElement('canvas');
         off.width = l.canvas.width;
         off.height = l.canvas.height;
         const octx = off.getContext('2d')!;
+        octx.imageSmoothingEnabled = false;
         octx.translate(
           axis === 'horizontal' ? off.width : 0,
           axis === 'vertical' ? off.height : 0
@@ -2034,26 +2435,37 @@ export default function App() {
         return {
           ...l,
           canvas: off,
-          x: axis === 'horizontal' ? canvasWidth - (l.x + l.width) : l.x,
-          y: axis === 'vertical' ? canvasHeight - (l.y + l.height) : l.y,
+          x:
+            axis === 'horizontal'
+              ? Math.round(boundMinX + (boundMaxX - (l.x + l.width)))
+              : l.x,
+          y:
+            axis === 'vertical'
+              ? Math.round(boundMinY + (boundMaxY - (l.y + l.height)))
+              : l.y,
+          rotationDeg: l.rotationDeg !== 0 ? -l.rotationDeg : 0,
         };
       });
+
       setLayers(nextLayers);
       setIsDirty(true);
-      pushHistorySnapshot(
-        nextLayers,
-        canvasWidth,
-        canvasHeight,
-        colorMode,
-        transparentCanvas,
-        activeLayerId
-      );
+      if (pendingLayerTransformIds.length === 0) {
+        pushHistorySnapshot(
+          nextLayers,
+          canvasWidth,
+          canvasHeight,
+          colorMode,
+          transparentCanvas,
+          activeLayerId
+        );
+      }
       setRevision((r) => r + 1);
     },
     [
       activeSelection,
       activeLayer,
       triggerLockedNotice,
+      pendingLayerTransformIds,
       layers,
       canvasWidth,
       canvasHeight,
@@ -2126,7 +2538,7 @@ export default function App() {
         const scale = Math.max(reqWidth / canvasWidth, reqHeight / canvasHeight);
         nextW = Math.max(reqWidth, Math.ceil(canvasWidth * scale));
         nextH = Math.max(reqHeight, Math.ceil(canvasHeight * scale));
-        applyCanvasOrSelectionResize(nextW, nextH, 'stretch');
+        applyFullCanvasResize(nextW, nextH, 'stretch');
       }
 
       const clampedW = Math.min(reqWidth, nextW);
@@ -2150,7 +2562,7 @@ export default function App() {
       commitLayerTransform,
       canvasWidth,
       canvasHeight,
-      applyCanvasOrSelectionResize,
+      applyFullCanvasResize,
     ]
   );
 
@@ -2196,14 +2608,6 @@ export default function App() {
     setResolutionPreview(null);
     setSelectedShapeTool('rect');
     setActiveTool('rect');
-    pushHistorySnapshot(
-      layers,
-      canvasWidth,
-      canvasHeight,
-      colorMode,
-      transparentCanvas,
-      activeLayer.id
-    );
     setRevision((r) => r + 1);
   }, [
     resolutionPreview,
@@ -2213,10 +2617,6 @@ export default function App() {
     transparentCanvas,
     color2,
     transparentSelection,
-    pushHistorySnapshot,
-    canvasWidth,
-    canvasHeight,
-    colorMode,
   ]);
 
   const handleToggleFullscreen = useCallback(async () => {
@@ -2298,7 +2698,7 @@ export default function App() {
           cancelActiveSelection();
           return;
         }
-        if (e.key === 'Delete') {
+        if (e.key === 'Delete' || e.key === 'Backspace') {
           e.preventDefault();
           handleDeleteSelection();
           return;
@@ -2565,8 +2965,18 @@ export default function App() {
         selectedShapeTool={selectedShapeTool}
         transparentSelection={transparentSelection}
         onSelectTool={(t) => {
-          if (activeSelection && t !== activeTool) commitActiveSelection();
-          if (pendingLayerTransformIds.length > 0 && t !== activeTool) commitLayerTransform();
+          if (
+            activeSelection &&
+            (t !== activeTool || (t !== 'pan' && t !== 'magnifier'))
+          ) {
+            commitActiveSelection();
+          }
+          if (
+            pendingLayerTransformIds.length > 0 &&
+            (t !== activeTool || (t !== 'move' && t !== 'pan' && t !== 'magnifier'))
+          ) {
+            commitLayerTransform();
+          }
           if (t !== 'text' && textInputState) {
             if (textInputState.value.trim()) {
               handleCommitTextLayer(
@@ -2645,6 +3055,19 @@ export default function App() {
         }}
         onSelectShape={(shape) => {
           if (activeSelection) commitActiveSelection();
+          if (pendingLayerTransformIds.length > 0) commitLayerTransform();
+          if (textInputState) {
+            if (textInputState.value.trim()) {
+              handleCommitTextLayer(
+                textInputState.x,
+                textInputState.y,
+                textInputState.value,
+                textInputState.editingLayerId
+              );
+            }
+            setTextInputState(null);
+            setEditingTextLayerId(null);
+          }
           setSelectedShapeTool(shape);
           setActiveTool(shape);
           if (activeTab === 'text') setActiveTab('home');
@@ -2670,12 +3093,40 @@ export default function App() {
         onToleranceChange={setTolerance}
         activeBrush={activeBrush}
         onSelectBrush={(b) => {
+          if (activeSelection) commitActiveSelection();
+          if (pendingLayerTransformIds.length > 0) commitLayerTransform();
+          if (textInputState) {
+            if (textInputState.value.trim()) {
+              handleCommitTextLayer(
+                textInputState.x,
+                textInputState.y,
+                textInputState.value,
+                textInputState.editingLayerId
+              );
+            }
+            setTextInputState(null);
+            setEditingTextLayerId(null);
+          }
           setActiveBrush(b);
           setActiveTool('brush');
           if (activeTab === 'text') setActiveTab('home');
         }}
         activeShapeId={activeShapeId}
         onPickShape={(id) => {
+          if (activeSelection) commitActiveSelection();
+          if (pendingLayerTransformIds.length > 0) commitLayerTransform();
+          if (textInputState) {
+            if (textInputState.value.trim()) {
+              handleCommitTextLayer(
+                textInputState.x,
+                textInputState.y,
+                textInputState.value,
+                textInputState.editingLayerId
+              );
+            }
+            setTextInputState(null);
+            setEditingTextLayerId(null);
+          }
           setActiveShapeId(id);
           setActiveTool('shape');
           if (activeTab === 'text') setActiveTab('home');
@@ -2861,6 +3312,7 @@ export default function App() {
                     (activeLayer?.locked ? activeLayer.id : layers.find((l) => l.locked)?.id);
                   if (targetId) handleToggleLayerLock(targetId);
                 }}
+                onBeginSelectionBackup={handleBeginSelectionBackup}
                 onSetSelection={handleSetSelection}
                 onCommitSelection={commitActiveSelection}
                 onCancelSelection={cancelActiveSelection}
@@ -3013,7 +3465,7 @@ export default function App() {
             setActiveModal(null);
           }}
           onResize={(mode) => {
-            applyCanvasOrSelectionResize(
+            applyFullCanvasResize(
               pendingCalcSize.width,
               pendingCalcSize.height,
               mode
@@ -3028,22 +3480,23 @@ export default function App() {
         />
       )}
 
-      {activeModal === 'resize' && hasCanvas && (
-        <ResizeModal
-          isSelectionResize={Boolean(activeSelection)}
-          currentWidth={
-            activeSelection ? Math.round(activeSelection.displayWidth) : canvasWidth
-          }
-          currentHeight={
-            activeSelection ? Math.round(activeSelection.displayHeight) : canvasHeight
-          }
-          onApply={(w, h) => {
-            setActiveModal(null);
-            applyCanvasOrSelectionResize(w, h, 'stretch');
-          }}
-          onClose={() => setActiveModal(null)}
-        />
-      )}
+      {activeModal === 'resize' && hasCanvas && (() => {
+        const resolved = resolveResizeTarget();
+        return (
+          <ResizeModal
+            resizeScope={resolved.scope}
+            targetLabel={resolved.targetLabel}
+            isSelectionResize={resolved.scope === 'selection'}
+            currentWidth={resolved.bounds.width}
+            currentHeight={resolved.bounds.height}
+            onApply={(w, h) => {
+              setActiveModal(null);
+              applyCanvasOrSelectionResize(w, h, 'stretch');
+            }}
+            onClose={() => setActiveModal(null)}
+          />
+        );
+      })()}
 
       {activeModal === 'selectByResolution' && (
         <SelectByResolutionModal

@@ -139,6 +139,7 @@ export function compositeLayersToCanvas(
   out.width = width;
   out.height = height;
   const ctx = out.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
 
   if (flattenOpaqueBg) {
     ctx.fillStyle = flattenOpaqueBg;
@@ -148,6 +149,7 @@ export function compositeLayersToCanvas(
   for (const layer of layers) {
     if (!layer.visible) continue;
     ctx.save();
+    ctx.imageSmoothingEnabled = false;
     ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity));
     ctx.globalCompositeOperation =
       layer.blendMode === 'normal'
@@ -169,6 +171,81 @@ export function compositeLayersToCanvas(
   }
 
   return out;
+}
+
+export function bakeLayerToWorkingBuffer(layer: EditorLayer): EditorLayer {
+  if (
+    layer.kind !== 'image' &&
+    layer.kind !== 'shape' &&
+    layer.kind !== 'raster'
+  ) {
+    return layer;
+  }
+
+  const targetW = Math.max(1, Math.round(layer.width));
+  const targetH = Math.max(1, Math.round(layer.height));
+  const degWrapped = ((layer.rotationDeg % 360) + 360) % 360;
+  const isZeroRot = degWrapped < 0.001 || degWrapped > 359.999;
+
+  if (
+    isZeroRot &&
+    targetW === layer.canvas.width &&
+    targetH === layer.canvas.height
+  ) {
+    return {
+      ...layer,
+      x: Math.round(layer.x),
+      y: Math.round(layer.y),
+      width: targetW,
+      height: targetH,
+      rotationDeg: 0,
+    };
+  }
+
+  if (isZeroRot) {
+    const c = document.createElement('canvas');
+    c.width = targetW;
+    c.height = targetH;
+    const ctx = c.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(layer.canvas, 0, 0, targetW, targetH);
+    return {
+      ...layer,
+      canvas: c,
+      x: Math.round(layer.x),
+      y: Math.round(layer.y),
+      width: targetW,
+      height: targetH,
+      rotationDeg: 0,
+    };
+  }
+
+  const rad = (layer.rotationDeg * Math.PI) / 180;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+  const bw = Math.max(1, Math.ceil(targetW * absCos + targetH * absSin));
+  const bh = Math.max(1, Math.ceil(targetW * absSin + targetH * absCos));
+
+  const c = document.createElement('canvas');
+  c.width = bw;
+  c.height = bh;
+  const ctx = c.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
+  ctx.translate(bw / 2, bh / 2);
+  ctx.rotate(rad);
+  ctx.drawImage(layer.canvas, -targetW / 2, -targetH / 2, targetW, targetH);
+
+  const cx = layer.x + layer.width / 2;
+  const cy = layer.y + layer.height / 2;
+  return {
+    ...layer,
+    canvas: c,
+    x: Math.round(cx - bw / 2),
+    y: Math.round(cy - bh / 2),
+    width: bw,
+    height: bh,
+    rotationDeg: 0,
+  };
 }
 
 function bakeLayerTransformedCanvas(layer: EditorLayer): {
@@ -194,6 +271,7 @@ function bakeLayerTransformedCanvas(layer: EditorLayer): {
   c.width = bw;
   c.height = bh;
   const ctx = c.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
   ctx.translate(bw / 2, bh / 2);
   ctx.rotate(rad);
   ctx.drawImage(layer.canvas, -layer.width / 2, -layer.height / 2, layer.width, layer.height);
