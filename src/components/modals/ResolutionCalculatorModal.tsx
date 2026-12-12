@@ -28,8 +28,11 @@ export function ResolutionCalculatorModal({
 
   const result = useMemo(() => {
     void calcSeed;
+    const parsedMp = parseFloat(targetMp);
+    const effectiveMp =
+      Number.isFinite(parsedMp) && parsedMp > 0 ? parsedMp : 1;
     return calculateOptimalResolution(
-      parseFloat(targetMp) || 1,
+      effectiveMp,
       aspectRatio,
       divisor,
       customRatio
@@ -60,9 +63,8 @@ export function ResolutionCalculatorModal({
               </span>
               <input
                 type="number"
-                step="0.1"
-                min="0.05"
-                max="100"
+                step="any"
+                min="0.0001"
                 value={targetMp}
                 onChange={(e) => setTargetMp(e.target.value)}
                 className="w-full h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C] font-mono-tabular"
@@ -167,7 +169,7 @@ export function ResolutionCalculatorModal({
           <div className="space-y-1.5 pt-1 text-[12px] font-mono-tabular">
             <div>
               Actual size: {result.actualPixels.toLocaleString()} pixels (
-              {result.actualMp.toFixed(4)} MP)
+              {result.actualMp.toFixed(4)} MP used)
             </div>
             <div>
               Aspect ratio: {result.actualRatioDecimal.toFixed(5)}:1 (requested{' '}
@@ -183,8 +185,8 @@ export function ResolutionCalculatorModal({
               {result.diffPercent.toFixed(2)}%)
             </div>
             <div className="text-[#555] dark:text-slate-400 pt-1">
-              Target: {result.targetMp.toFixed(4)} MP • Selected divisor:{' '}
-              {result.divisor}
+              Target estimate: {result.targetMp.toFixed(4)} MP • Selected
+              divisor: {result.divisor}
             </div>
           </div>
         </div>

@@ -156,7 +156,8 @@ export function calculateOptimalResolution(
   divisor: number,
   customRatioInput: string
 ): CalculatorResult {
-  const targetMp = Math.max(0.01, Math.min(200, Number(targetMpInput) || 1));
+  const parsedMp = Number(targetMpInput);
+  const targetMp = Number.isFinite(parsedMp) && parsedMp > 0 ? parsedMp : 1;
   const safeDivisor = Math.max(1, Math.round(divisor || 64));
 
   const parsed =
@@ -180,32 +181,38 @@ export function calculateOptimalResolution(
 
   let bestW = baseKW * safeDivisor;
   let bestH = baseKH * safeDivisor;
-  let bestScore = Number.POSITIVE_INFINITY;
+  let bestPixelDiff = Number.POSITIVE_INFINITY;
+  let bestRatioDiff = Number.POSITIVE_INFINITY;
 
-  const searchRadius = 10;
+  const considerCandidate = (w: number, h: number) => {
+    const pixelDiff = Math.abs(w * h - targetPixels);
+    const ratioDiff = Math.abs(w / h - targetRatio);
+    if (
+      pixelDiff < bestPixelDiff - 1e-6 ||
+      (Math.abs(pixelDiff - bestPixelDiff) <= 1e-6 && ratioDiff < bestRatioDiff)
+    ) {
+      bestPixelDiff = pixelDiff;
+      bestRatioDiff = ratioDiff;
+      bestW = w;
+      bestH = h;
+    }
+  };
+
+  const searchRadius = 25;
   for (let dw = -searchRadius; dw <= searchRadius; dw++) {
     const kw = baseKW + dw;
     if (kw < 1) continue;
     const w = kw * safeDivisor;
+    const kh = Math.max(1, Math.round(w / targetRatio / safeDivisor));
+    considerCandidate(w, kh * safeDivisor);
+  }
 
-    const matchedKH = Math.max(1, Math.round(w / targetRatio / safeDivisor));
-    for (let dh = -2; dh <= 2; dh++) {
-      const kh = matchedKH + dh;
-      if (kh < 1) continue;
-      const h = kh * safeDivisor;
-      const area = w * h;
-      const ratio = w / h;
-
-      const areaErr = Math.abs(area - targetPixels) / targetPixels;
-      const ratioErr = Math.abs(ratio - targetRatio) / targetRatio;
-      const score = areaErr + 2.0 * ratioErr;
-
-      if (score < bestScore) {
-        bestScore = score;
-        bestW = w;
-        bestH = h;
-      }
-    }
+  for (let dh = -searchRadius; dh <= searchRadius; dh++) {
+    const kh = baseKH + dh;
+    if (kh < 1) continue;
+    const h = kh * safeDivisor;
+    const kw = Math.max(1, Math.round((h * targetRatio) / safeDivisor));
+    considerCandidate(kw * safeDivisor, h);
   }
 
   const actualPixels = bestW * bestH;
