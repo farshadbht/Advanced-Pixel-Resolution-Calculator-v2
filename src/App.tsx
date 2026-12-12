@@ -1,26 +1,45 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActiveModal,
   ActiveSelection,
   ActiveTool,
+  BlendMode,
+  BrushType,
   CanvasUnit,
   ColorMode,
+  EditorLayer,
   ExportFormat,
   HistorySnapshot,
+  LayerSnapshot,
   Point,
   RecentPicture,
+  Rect,
   ResizeFitMode,
   ResolutionPreviewState,
   RibbonTab,
   SelectionTool,
+  TextMeta,
+  TextureStyle,
   ThemeMode,
 } from './types/editor';
+import { resolveBaseHexColor } from './constants/palette';
 import {
   applyColorModeToImageData,
   encodeCanvasToFormat,
+  hexToRgb,
+  resampleSelectionData,
   resizeCanvasContent,
 } from './utils/canvasAlgorithms';
 import {
+  compositeLayersToCanvas,
+  parsePsdBufferToProject,
+  renderTextMetaToCanvas,
+  serializeProjectToPsdUint8Array,
+  traceMaskContourSvgPath,
+} from './utils/contourAndPsd';
+import { renderShapeToCanvas } from './utils/shapesCatalog';
+import {
+  base64ToArrayBuffer,
   exportImageWithBridge,
   getSavedTheme,
   isElectronEnv,
@@ -47,28 +66,105 @@ import { RotateByDegreeModal } from './components/modals/RotateByDegreeModal';
 import { EditColorsModal } from './components/modals/EditColorsModal';
 import { ShortcutKeysModal } from './components/modals/ShortcutKeysModal';
 
+const DEFAULT_WIDTH = 600;
+const DEFAULT_HEIGHT = 800;
+
+function cloneCanvasElement(src: HTMLCanvasElement): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, src.width);
+  c.height = Math.max(1, src.height);
+  c.getContext('2d')!.drawImage(src, 0, 0);
+  return c;
+}
+
+function layersToSnapshots(layers: EditorLayer[]): LayerSnapshot[] {
+  return layers.map((l) => {
+    const ctx = l.canvas.getContext('2d')!;
+    return {
+      id: l.id,
+      name: l.name,
+      kind: l.kind,
+      x: l.x,
+      y: l.y,
+      width: l.width,
+      height: l.height,
+      rotationDeg: l.rotationDeg,
+      opacity: l.opacity,
+      blendMode: l.blendMode,
+      visible: l.visible,
+      locked: l.locked,
+      checked: l.checked,
+      imageData: ctx.getImageData(0, 0, l.canvas.width, l.canvas.height),
+      textMeta: l.textMeta ? { ...l.textMeta } : undefined,
+      shapeMeta: l.shapeMeta ? { ...l.shapeMeta } : undefined,
+    };
+  });
+}
+
+function snapshotsToLayers(snaps: LayerSnapshot[]): EditorLayer[] {
+  return snaps.map((s) => {
+    const c = document.createElement('canvas');
+    c.width = s.imageData.width;
+    c.height = s.imageData.height;
+    c.getContext('2d')!.putImageData(
+      new ImageData(
+        new Uint8ClampedArray(s.imageData.data),
+        s.imageData.width,
+        s.imageData.height
+      ),
+      0,
+      0
+    );
+    return {
+      id: s.id,
+      name: s.name,
+      kind: s.kind,
+      canvas: c,
+      x: s.x,
+      y: s.y,
+      width: s.width,
+      height: s.height,
+      rotationDeg: s.rotationDeg,
+      opacity: s.opacity,
+      blendMode: s.blendMode,
+      visible: s.visible,
+      locked: s.locked,
+      checked: s.checked,
+      textMeta: s.textMeta ? { ...s.textMeta } : undefined,
+      shapeMeta: s.shapeMeta ? { ...s.shapeMeta } : undefined,
+    };
+  });
+}
+
 export default function App() {
-  // Splash & Theme
-  const [showSplash, setShowSplash] = useState(true);
+  // Standalone 3-second splash appears BEFORE workspace mounts (skipped in Electron when native splashWindow already ran)
+  const [showSplash, setShowSplash] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('electronSplash') !== '1';
+  });
   const [theme, setTheme] = useState<ThemeMode>(() => getSavedTheme());
 
-  // Navigation & View State
+  // Navigation & Modal State
   const [activeTab, setActiveTab] = useState<RibbonTab>('home');
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [pendingCalcSize, setPendingCalcSize] = useState<{
     width: number;
     height: number;
+    transparent: boolean;
   } | null>(null);
 
-  // Canvas & Document State (starts empty after splash until New / Open / Create Canvas)
-  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Document & Multi-Layer State
   const [hasCanvas, setHasCanvas] = useState(false);
-  const [canvasWidth, setCanvasWidth] = useState(355);
-  const [canvasHeight, setCanvasHeight] = useState(600);
+  const [canvasWidth, setCanvasWidth] = useState(DEFAULT_WIDTH);
+  const [canvasHeight, setCanvasHeight] = useState(DEFAULT_HEIGHT);
   const [unit, setUnit] = useState<CanvasUnit>('Pixels');
   const [colorMode, setColorMode] = useState<ColorMode>('Color');
-  const [fileName, setFileName] = useState('Untitled.png');
+  const [transparentCanvas, setTransparentCanvas] = useState<boolean>(true);
+  const [layers, setLayers] = useState<EditorLayer[]>([]);
+  const [activeLayerId, setActiveLayerId] = useState<string>('');
+  const [copiedLayerSnapshot, setCopiedLayerSnapshot] = useState<LayerSnapshot | null>(null);
+  const [fileName, setFileName] = useState('Untitled.psd');
   const [filePath, setFilePath] = useState<string | undefined>(undefined);
   const [isDirty, setIsDirty] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -83,10 +179,13 @@ export default function App() {
   const [scrollOffset, setScrollOffset] = useState({ left: 0, top: 0 });
   const [cursorPos, setCursorPos] = useState<Point | null>(null);
 
-  // Tools & Colors
+  // Tools, Brushes, Shapes, Text & Colors
   const [activeTool, setActiveTool] = useState<ActiveTool>('pencil');
-  const [selectedShapeTool, setSelectedShapeTool] =
-    useState<SelectionTool>('rect');
+  const [selectedShapeTool, setSelectedShapeTool] = useState<SelectionTool>('rect');
+  const [activeBrush, setActiveBrush] = useState<BrushType>('standard');
+  const [activeShapeId, setActiveShapeId] = useState<string>('rect');
+  const [outlineStyle, setOutlineStyle] = useState<TextureStyle>('solid');
+  const [fillStyle, setFillStyle] = useState<TextureStyle>('none');
   const [penSize, setPenSize] = useState(3);
   const [tolerance, setTolerance] = useState(24);
   const [color1, setColor1] = useState('#000000');
@@ -94,40 +193,54 @@ export default function App() {
   const [activeColorSlot, setActiveColorSlot] = useState<1 | 2>(1);
   const [transparentSelection, setTransparentSelection] = useState(false);
 
-  // Selection, Clipboard, Rotation & Resolution Preview
-  const [activeSelection, setActiveSelection] =
-    useState<ActiveSelection | null>(null);
+  const [textStyle, setTextStyle] = useState<Omit<TextMeta, 'content' | 'color1' | 'color2'>>({
+    fontFamily: 'Calibri',
+    fontSize: 24,
+    bold: false,
+    italic: false,
+    underline: false,
+    strikethrough: false,
+    backgroundMode: 'transparent',
+  });
+  const [editingTextLayerId, setEditingTextLayerId] = useState<string | null>(null);
+
+  // Selection, Clipboard, Layer Transforms & Preview
+  const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
   const [clipboardBuffer, setClipboardBuffer] = useState<ImageData | null>(null);
+  const [pendingLayerTransformIds, setPendingLayerTransformIds] = useState<string[]>([]);
+  const transformBackupRef = useRef<{
+    layers: LayerSnapshot[];
+    isNewPlacement: boolean;
+  } | null>(null);
+  const selectionBackupRef = useRef<LayerSnapshot[] | null>(null);
   const [freeHandRotateActive, setFreeHandRotateActive] = useState(false);
   const [resolutionPreview, setResolutionPreview] =
     useState<ResolutionPreviewState | null>(null);
 
-  // History & Recent Pictures
+  // History & Recent Files
   const historyRef = useRef<HistorySnapshot[]>([]);
   const historyIndexRef = useRef<number>(-1);
   const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false });
   const [recentPictures, setRecentPictures] = useState<RecentPicture[]>([]);
 
-  // Apply Tailwind .dark class on root <html>
+  const activeLayer = useMemo(
+    () => layers.find((l) => l.id === activeLayerId) || layers[layers.length - 1],
+    [layers, activeLayerId]
+  );
+
+  const showTextTab =
+    activeTool === 'text' ||
+    Boolean(editingTextLayerId) ||
+    (activeTab === 'text' && activeLayer?.kind === 'text');
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     saveThemePreference(theme);
   }, [theme]);
 
-  // Load recent pictures on mount
   useEffect(() => {
     loadRecentPictures().then(setRecentPictures);
   }, []);
-
-  // Ensure offscreen baseCanvas element exists
-  const ensureBaseCanvas = (w: number, h: number): HTMLCanvasElement => {
-    if (!baseCanvasRef.current) {
-      baseCanvasRef.current = document.createElement('canvas');
-    }
-    baseCanvasRef.current.width = w;
-    baseCanvasRef.current.height = h;
-    return baseCanvasRef.current;
-  };
 
   const syncHistoryMeta = () => {
     setHistoryMeta({
@@ -137,109 +250,268 @@ export default function App() {
   };
 
   const pushHistorySnapshot = useCallback(
-    (modeOverride?: ColorMode) => {
-      const base = baseCanvasRef.current;
-      if (!base) return;
-      const ctx = base.getContext('2d')!;
+    (
+      nextLayers: EditorLayer[],
+      nextW: number,
+      nextH: number,
+      nextMode: ColorMode,
+      nextTransparent: boolean,
+      nextActiveId: string
+    ) => {
       const snap: HistorySnapshot = {
-        width: base.width,
-        height: base.height,
-        imageData: ctx.getImageData(0, 0, base.width, base.height),
-        colorMode: modeOverride ?? colorMode,
+        width: nextW,
+        height: nextH,
+        colorMode: nextMode,
+        transparentCanvas: nextTransparent,
+        activeLayerId: nextActiveId,
+        layers: layersToSnapshots(nextLayers),
       };
       const truncated = historyRef.current.slice(0, historyIndexRef.current + 1);
       truncated.push(snap);
-      if (truncated.length > 30) truncated.shift();
+      if (truncated.length > 25) truncated.shift();
       historyRef.current = truncated;
       historyIndexRef.current = truncated.length - 1;
       syncHistoryMeta();
     },
-    [colorMode]
+    []
   );
 
-  const resetHistoryWithCurrentCanvas = useCallback(
-    (modeOverride?: ColorMode) => {
-      const base = baseCanvasRef.current;
-      if (!base) return;
-      const ctx = base.getContext('2d')!;
+  const resetHistory = useCallback(
+    (
+      nextLayers: EditorLayer[],
+      nextW: number,
+      nextH: number,
+      nextMode: ColorMode,
+      nextTransparent: boolean,
+      nextActiveId: string
+    ) => {
       historyRef.current = [
         {
-          width: base.width,
-          height: base.height,
-          imageData: ctx.getImageData(0, 0, base.width, base.height),
-          colorMode: modeOverride ?? colorMode,
+          width: nextW,
+          height: nextH,
+          colorMode: nextMode,
+          transparentCanvas: nextTransparent,
+          activeLayerId: nextActiveId,
+          layers: layersToSnapshots(nextLayers),
         },
       ];
       historyIndexRef.current = 0;
       syncHistoryMeta();
     },
-    [colorMode]
+    []
   );
 
   const createBlankCanvas = useCallback(
     (
-      width: number,
-      height: number,
+      width = DEFAULT_WIDTH,
+      height = DEFAULT_HEIGHT,
       nextUnit: CanvasUnit = unit,
-      nextColorMode: ColorMode = colorMode
+      nextColorMode: ColorMode = colorMode,
+      nextTransparent = true
     ) => {
-      const canvas = ensureBaseCanvas(width, height);
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, width, height);
+      const base = document.createElement('canvas');
+      base.width = width;
+      base.height = height;
+      const bctx = base.getContext('2d')!;
+      if (!nextTransparent) {
+        bctx.fillStyle = '#FFFFFF';
+        bctx.fillRect(0, 0, width, height);
+      }
 
+      const baseLayer: EditorLayer = {
+        id: `layer-${Date.now()}-canvas`,
+        name: 'Canvas',
+        kind: 'canvas',
+        canvas: base,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        visible: true,
+        locked: true, // Bottom base layer locked by default
+        checked: false,
+      };
+
+      const nextLayers = [baseLayer];
+      setLayers(nextLayers);
+      setActiveLayerId(baseLayer.id);
       setCanvasWidth(width);
       setCanvasHeight(height);
       setUnit(nextUnit);
       setColorMode(nextColorMode);
+      setTransparentCanvas(nextTransparent);
       setHasCanvas(true);
-      setFileName('Untitled.png');
+      setFileName('Untitled.psd');
       setFilePath(undefined);
       setIsDirty(false);
       setActiveSelection(null);
+      setPendingLayerTransformIds([]);
       setResolutionPreview(null);
       setFreeHandRotateActive(false);
       setZoom(1);
-      resetHistoryWithCurrentCanvas(nextColorMode);
+      resetHistory(nextLayers, width, height, nextColorMode, nextTransparent, baseLayer.id);
       setRevision((r) => r + 1);
     },
-    [unit, colorMode, resetHistoryWithCurrentCanvas]
+    [unit, colorMode, resetHistory]
   );
 
-  const loadDataUrlOntoCanvas = useCallback(
-    (dataUrl: string, loadedName: string, loadedPath?: string) => {
+  const loadProjectDocument = useCallback(
+    (
+      width: number,
+      height: number,
+      nextLayers: EditorLayer[],
+      nextName: string,
+      nextPath: string | undefined,
+      nextMode: ColorMode,
+      nextTransparent: boolean
+    ) => {
+      const topId = nextLayers[nextLayers.length - 1]?.id || '';
+      setLayers(nextLayers);
+      setActiveLayerId(topId);
+      setCanvasWidth(width);
+      setCanvasHeight(height);
+      setColorMode(nextMode);
+      setTransparentCanvas(nextTransparent);
+      setHasCanvas(true);
+      setFileName(nextName);
+      setFilePath(nextPath);
+      setIsDirty(false);
+      setActiveSelection(null);
+      setPendingLayerTransformIds([]);
+      setResolutionPreview(null);
+      setFreeHandRotateActive(false);
+      setZoom(1);
+      resetHistory(nextLayers, width, height, nextMode, nextTransparent, topId);
+      setRevision((r) => r + 1);
+    },
+    [resetHistory]
+  );
+
+  const loadImageAsProjectOrLayer = useCallback(
+    (dataUrl: string, loadedName: string, loadedPath?: string, asNewLayer = false) => {
       const img = new Image();
       img.onload = () => {
         const w = Math.max(1, img.naturalWidth || img.width);
         const h = Math.max(1, img.naturalHeight || img.height);
-        const canvas = ensureBaseCanvas(w, h);
-        const ctx = canvas.getContext('2d')!;
-        ctx.clearRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
 
-        setCanvasWidth(w);
-        setCanvasHeight(h);
-        setColorMode('Color');
-        setHasCanvas(true);
-        setFileName(loadedName);
-        setFilePath(loadedPath);
-        setIsDirty(false);
-        setActiveSelection(null);
-        setResolutionPreview(null);
-        setFreeHandRotateActive(false);
-        setZoom(1);
-        resetHistoryWithCurrentCanvas('Color');
-        setRevision((r) => r + 1);
+        const imgCanvas = document.createElement('canvas');
+        imgCanvas.width = w;
+        imgCanvas.height = h;
+        imgCanvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
+
+        if (asNewLayer && hasCanvas) {
+          const newLayer: EditorLayer = {
+            id: `layer-${Date.now()}-img`,
+            name: loadedName.replace(/\.[^.]+$/, '') || `Image ${layers.length}`,
+            kind: 'image',
+            canvas: imgCanvas,
+            x: Math.max(0, Math.round((canvasWidth - w) / 2)),
+            y: Math.max(0, Math.round((canvasHeight - h) / 2)),
+            width: w,
+            height: h,
+            rotationDeg: 0,
+            opacity: 1,
+            blendMode: 'normal',
+            visible: true,
+            locked: false,
+            checked: false,
+          };
+          transformBackupRef.current = {
+            layers: layersToSnapshots(layers),
+            isNewPlacement: true,
+          };
+          const idx = layers.findIndex((l) => l.id === activeLayerId);
+          const insertAt = idx >= 0 ? idx + 1 : layers.length;
+          const next = [...layers];
+          next.splice(insertAt, 0, newLayer);
+          setLayers(next);
+          setActiveLayerId(newLayer.id);
+          setPendingLayerTransformIds([newLayer.id]);
+          setIsDirty(true);
+          setRevision((r) => r + 1);
+          return;
+        }
+
+        // Open as full project (base Canvas unlocked so direct edits/selections work)
+        const baseLayer: EditorLayer = {
+          id: `layer-${Date.now()}-canvas`,
+          name: 'Canvas',
+          kind: 'canvas',
+          canvas: imgCanvas,
+          x: 0,
+          y: 0,
+          width: w,
+          height: h,
+          rotationDeg: 0,
+          opacity: 1,
+          blendMode: 'normal',
+          visible: true,
+          locked: false,
+          checked: false,
+        };
+        loadProjectDocument(w, h, [baseLayer], loadedName, loadedPath, 'Color', true);
       };
       img.src = dataUrl;
     },
-    [resetHistoryWithCurrentCanvas]
+    [hasCanvas, layers, activeLayerId, canvasWidth, canvasHeight, loadProjectDocument]
+  );
+
+  // Ensure writable unlocked layer for Pencil / Brush / Fill / Eraser
+  const handleEnsureDrawableLayer = useCallback((): EditorLayer | null => {
+    if (!activeLayer) return null;
+    if (!activeLayer.locked) return activeLayer;
+
+    // If only base Canvas exists and is locked by default, automatically add "Layer 1" above it
+    if (layers.length === 1 && activeLayer.kind === 'canvas') {
+      const c = document.createElement('canvas');
+      c.width = canvasWidth;
+      c.height = canvasHeight;
+      const newLayer: EditorLayer = {
+        id: `layer-${Date.now()}-draw`,
+        name: 'Layer 1',
+        kind: 'raster',
+        canvas: c,
+        x: 0,
+        y: 0,
+        width: canvasWidth,
+        height: canvasHeight,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        visible: true,
+        locked: false,
+        checked: false,
+      };
+      const next = [...layers, newLayer];
+      setLayers(next);
+      setActiveLayerId(newLayer.id);
+      return newLayer;
+    }
+
+    return null;
+  }, [activeLayer, layers, canvasWidth, canvasHeight]);
+
+  // Save pre-selection snapshot whenever a new selection starts
+  const handleSetSelection = useCallback(
+    (sel: ActiveSelection | null) => {
+      if (sel && !activeSelection) {
+        selectionBackupRef.current = layersToSnapshots(layers);
+      }
+      setActiveSelection(sel);
+    },
+    [activeSelection, layers]
   );
 
   const commitActiveSelection = useCallback(() => {
-    if (!activeSelection || !baseCanvasRef.current) return;
-    const base = baseCanvasRef.current;
-    const bctx = base.getContext('2d')!;
+    if (!activeSelection) return;
+    const target = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+    if (!target) {
+      setActiveSelection(null);
+      return;
+    }
 
     const off = document.createElement('canvas');
     off.width = activeSelection.width;
@@ -256,11 +528,10 @@ export default function App() {
       }
     }
     if (transparentSelection || activeSelection.transparent) {
-      const r2 = parseInt(color2.slice(1, 3), 16);
-      const g2 = parseInt(color2.slice(3, 5), 16);
-      const b2 = parseInt(color2.slice(5, 7), 16);
+      const { r: r2, g: g2, b: b2 } = hexToRgb(color2);
       for (let i = 0; i < imgCopy.data.length; i += 4) {
         if (
+          imgCopy.data[i + 3] > 0 &&
           Math.abs(imgCopy.data[i] - r2) <= 10 &&
           Math.abs(imgCopy.data[i + 1] - g2) <= 10 &&
           Math.abs(imgCopy.data[i + 2] - b2) <= 10
@@ -271,52 +542,148 @@ export default function App() {
     }
     octx.putImageData(imgCopy, 0, 0);
 
-    bctx.save();
-    const cx = activeSelection.x + activeSelection.width / 2;
-    const cy = activeSelection.y + activeSelection.height / 2;
-    bctx.translate(cx, cy);
-    bctx.rotate((activeSelection.rotationDeg * Math.PI) / 180);
-    bctx.drawImage(
+    const lctx = target.canvas.getContext('2d')!;
+    lctx.save();
+    const cx = activeSelection.x - target.x + activeSelection.displayWidth / 2;
+    const cy = activeSelection.y - target.y + activeSelection.displayHeight / 2;
+    lctx.translate(cx, cy);
+    lctx.rotate((activeSelection.rotationDeg * Math.PI) / 180);
+    lctx.drawImage(
       off,
-      -activeSelection.width / 2,
-      -activeSelection.height / 2
+      -activeSelection.displayWidth / 2,
+      -activeSelection.displayHeight / 2,
+      activeSelection.displayWidth,
+      activeSelection.displayHeight
     );
-    bctx.restore();
+    lctx.restore();
 
+    selectionBackupRef.current = null;
     setActiveSelection(null);
     setFreeHandRotateActive(false);
     setIsDirty(true);
-    pushHistorySnapshot();
+    pushHistorySnapshot(
+      layers,
+      canvasWidth,
+      canvasHeight,
+      colorMode,
+      transparentCanvas,
+      activeLayerId
+    );
     setRevision((r) => r + 1);
-  }, [activeSelection, transparentSelection, color2, pushHistorySnapshot]);
+  }, [
+    activeSelection,
+    layers,
+    activeLayer,
+    transparentSelection,
+    color2,
+    pushHistorySnapshot,
+    canvasWidth,
+    canvasHeight,
+    colorMode,
+    transparentCanvas,
+    activeLayerId,
+  ]);
 
-  const handleCanvasMutated = useCallback(
+  const cancelActiveSelection = useCallback(() => {
+    if (!activeSelection) return;
+    if (selectionBackupRef.current) {
+      const restored = snapshotsToLayers(selectionBackupRef.current);
+      setLayers(restored);
+      selectionBackupRef.current = null;
+    }
+    setActiveSelection(null);
+    setFreeHandRotateActive(false);
+    setRevision((r) => r + 1);
+  }, [activeSelection]);
+
+  const commitLayerTransform = useCallback(() => {
+    if (pendingLayerTransformIds.length === 0) return;
+    transformBackupRef.current = null;
+    setPendingLayerTransformIds([]);
+    setFreeHandRotateActive(false);
+    setIsDirty(true);
+    pushHistorySnapshot(
+      layers,
+      canvasWidth,
+      canvasHeight,
+      colorMode,
+      transparentCanvas,
+      activeLayerId
+    );
+    setRevision((r) => r + 1);
+  }, [
+    pendingLayerTransformIds,
+    layers,
+    canvasWidth,
+    canvasHeight,
+    colorMode,
+    transparentCanvas,
+    activeLayerId,
+    pushHistorySnapshot,
+  ]);
+
+  const cancelLayerTransform = useCallback(() => {
+    if (pendingLayerTransformIds.length === 0) return;
+    if (transformBackupRef.current) {
+      const restored = snapshotsToLayers(transformBackupRef.current.layers);
+      setLayers(restored);
+      setActiveLayerId(restored[restored.length - 1]?.id || '');
+      transformBackupRef.current = null;
+    }
+    setPendingLayerTransformIds([]);
+    setFreeHandRotateActive(false);
+    setRevision((r) => r + 1);
+  }, [pendingLayerTransformIds]);
+
+  const handleLayerMutated = useCallback(
     (shouldPushHistory: boolean) => {
-      if (colorMode === 'Black and white' && baseCanvasRef.current) {
-        const ctx = baseCanvasRef.current.getContext('2d')!;
-        const img = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-        ctx.putImageData(applyColorModeToImageData(img, 'Black and white'), 0, 0);
+      if (colorMode === 'Black and white') {
+        for (const layer of layers) {
+          if (!layer.locked) {
+            const ctx = layer.canvas.getContext('2d')!;
+            const img = ctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
+            ctx.putImageData(applyColorModeToImageData(img, 'Black and white'), 0, 0);
+          }
+        }
       }
       setIsDirty(true);
       if (shouldPushHistory) {
-        pushHistorySnapshot();
+        pushHistorySnapshot(
+          layers,
+          canvasWidth,
+          canvasHeight,
+          colorMode,
+          transparentCanvas,
+          activeLayerId
+        );
       }
       setRevision((r) => r + 1);
     },
-    [colorMode, canvasWidth, canvasHeight, pushHistorySnapshot]
+    [
+      colorMode,
+      layers,
+      canvasWidth,
+      canvasHeight,
+      transparentCanvas,
+      activeLayerId,
+      pushHistorySnapshot,
+    ]
   );
 
   // Undo & Redo
   const handleUndo = useCallback(() => {
-    if (historyIndexRef.current <= 0 || !baseCanvasRef.current) return;
+    if (historyIndexRef.current <= 0) return;
     historyIndexRef.current -= 1;
     const snap = historyRef.current[historyIndexRef.current];
-    const base = ensureBaseCanvas(snap.width, snap.height);
-    base.getContext('2d')!.putImageData(snap.imageData, 0, 0);
+    const restored = snapshotsToLayers(snap.layers);
+    setLayers(restored);
+    setActiveLayerId(snap.activeLayerId);
     setCanvasWidth(snap.width);
     setCanvasHeight(snap.height);
     setColorMode(snap.colorMode);
+    setTransparentCanvas(snap.transparentCanvas);
     setActiveSelection(null);
+    setPendingLayerTransformIds([]);
     setResolutionPreview(null);
     setFreeHandRotateActive(false);
     syncHistoryMeta();
@@ -324,102 +691,185 @@ export default function App() {
   }, []);
 
   const handleRedo = useCallback(() => {
-    if (
-      historyIndexRef.current >= historyRef.current.length - 1 ||
-      !baseCanvasRef.current
-    )
-      return;
+    if (historyIndexRef.current >= historyRef.current.length - 1) return;
     historyIndexRef.current += 1;
     const snap = historyRef.current[historyIndexRef.current];
-    const base = ensureBaseCanvas(snap.width, snap.height);
-    base.getContext('2d')!.putImageData(snap.imageData, 0, 0);
+    const restored = snapshotsToLayers(snap.layers);
+    setLayers(restored);
+    setActiveLayerId(snap.activeLayerId);
     setCanvasWidth(snap.width);
     setCanvasHeight(snap.height);
     setColorMode(snap.colorMode);
+    setTransparentCanvas(snap.transparentCanvas);
     setActiveSelection(null);
+    setPendingLayerTransformIds([]);
     setResolutionPreview(null);
     setFreeHandRotateActive(false);
     syncHistoryMeta();
     setRevision((r) => r + 1);
   }, []);
 
-  // File Actions
+  // File Open / Save / Export / Drag-Drop
   const handleOpenFile = useCallback(async () => {
     const res = await openImageWithBridge();
-    if (res.canceled || !res.dataUrl) return;
+    if (res.canceled) return;
     if (res.recent) setRecentPictures(res.recent);
-    loadDataUrlOntoCanvas(
-      res.dataUrl,
-      res.fileName || 'Opened Image.png',
-      res.filePath
-    );
-  }, [loadDataUrlOntoCanvas]);
+    if (res.isPsd && res.arrayBuffer) {
+      const parsed = parsePsdBufferToProject(res.arrayBuffer);
+      loadProjectDocument(
+        parsed.width,
+        parsed.height,
+        parsed.layers,
+        res.fileName || 'Project.psd',
+        res.filePath,
+        parsed.colorMode,
+        parsed.transparentCanvas
+      );
+      return;
+    }
+    if (res.dataUrl) {
+      loadImageAsProjectOrLayer(
+        res.dataUrl,
+        res.fileName || 'Opened Image.png',
+        res.filePath,
+        false
+      );
+    }
+  }, [loadProjectDocument, loadImageAsProjectOrLayer]);
 
   const handleOpenRecent = useCallback(
     async (item: RecentPicture) => {
       if (isElectronEnv() && window.desktopBridge && item.filePath) {
         const res = await window.desktopBridge.readImagePath(item.filePath);
-        if (res.found && res.dataUrl) {
+        if (res.found) {
           if (res.recent) setRecentPictures(res.recent);
-          loadDataUrlOntoCanvas(
-            res.dataUrl,
-            res.fileName || item.fileName,
-            res.filePath
-          );
-          return;
+          if (res.isPsd && res.base64Data) {
+            const parsed = parsePsdBufferToProject(base64ToArrayBuffer(res.base64Data));
+            loadProjectDocument(
+              parsed.width,
+              parsed.height,
+              parsed.layers,
+              res.fileName || item.fileName,
+              res.filePath,
+              parsed.colorMode,
+              parsed.transparentCanvas
+            );
+            return;
+          }
+          if (res.dataUrl) {
+            loadImageAsProjectOrLayer(
+              res.dataUrl,
+              res.fileName || item.fileName,
+              res.filePath,
+              false
+            );
+            return;
+          }
         }
       }
       if (item.dataUrl) {
-        loadDataUrlOntoCanvas(item.dataUrl, item.fileName, item.filePath);
+        loadImageAsProjectOrLayer(item.dataUrl, item.fileName, item.filePath, false);
       } else {
         handleOpenFile();
       }
     },
-    [loadDataUrlOntoCanvas, handleOpenFile]
+    [loadProjectDocument, loadImageAsProjectOrLayer, handleOpenFile]
   );
 
-  const getCompositedCanvas = useCallback((): HTMLCanvasElement | null => {
-    if (!baseCanvasRef.current) return null;
-    if (!activeSelection) return baseCanvasRef.current;
+  const handleDropFiles = useCallback(
+    (files: FileList) => {
+      const file = files[0];
+      if (!file) return;
+      if (file.name.toLowerCase().endsWith('.psd')) {
+        file.arrayBuffer().then((buf) => {
+          const parsed = parsePsdBufferToProject(buf);
+          loadProjectDocument(
+            parsed.width,
+            parsed.height,
+            parsed.layers,
+            file.name,
+            undefined,
+            parsed.colorMode,
+            parsed.transparentCanvas
+          );
+        });
+        return;
+      }
+      if (!file.type.startsWith('image/')) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          loadImageAsProjectOrLayer(reader.result, file.name, undefined, hasCanvas);
+        }
+      };
+      reader.readAsDataURL(file);
+    },
+    [hasCanvas, loadProjectDocument, loadImageAsProjectOrLayer]
+  );
 
-    const tmp = document.createElement('canvas');
-    tmp.width = canvasWidth;
-    tmp.height = canvasHeight;
-    const ctx = tmp.getContext('2d')!;
-    ctx.drawImage(baseCanvasRef.current, 0, 0);
-
-    const off = document.createElement('canvas');
-    off.width = activeSelection.width;
-    off.height = activeSelection.height;
-    off.getContext('2d')!.putImageData(activeSelection.imageData, 0, 0);
-
-    ctx.save();
-    ctx.translate(
-      activeSelection.x + activeSelection.width / 2,
-      activeSelection.y + activeSelection.height / 2
-    );
-    ctx.rotate((activeSelection.rotationDeg * Math.PI) / 180);
-    ctx.drawImage(
-      off,
-      -activeSelection.width / 2,
-      -activeSelection.height / 2
-    );
-    ctx.restore();
-    return tmp;
-  }, [activeSelection, canvasWidth, canvasHeight]);
+  const getCompositedCanvas = useCallback(
+    (flattenOpaqueBg?: string): HTMLCanvasElement => {
+      const comp = compositeLayersToCanvas(canvasWidth, canvasHeight, layers, flattenOpaqueBg);
+      if (activeSelection) {
+        const ctx = comp.getContext('2d')!;
+        const off = document.createElement('canvas');
+        off.width = activeSelection.width;
+        off.height = activeSelection.height;
+        off.getContext('2d')!.putImageData(activeSelection.imageData, 0, 0);
+        ctx.save();
+        ctx.translate(
+          activeSelection.x + activeSelection.displayWidth / 2,
+          activeSelection.y + activeSelection.displayHeight / 2
+        );
+        ctx.rotate((activeSelection.rotationDeg * Math.PI) / 180);
+        ctx.drawImage(
+          off,
+          -activeSelection.displayWidth / 2,
+          -activeSelection.displayHeight / 2,
+          activeSelection.displayWidth,
+          activeSelection.displayHeight
+        );
+        ctx.restore();
+      }
+      return comp;
+    },
+    [canvasWidth, canvasHeight, layers, activeSelection]
+  );
 
   const handleSave = useCallback(async () => {
-    const comp = getCompositedCanvas();
-    if (!comp) return;
+    if (!hasCanvas) return;
     const ext = fileName.split('.').pop()?.toLowerCase();
     const format: ExportFormat =
-      ext === 'jpg' || ext === 'jpeg'
+      ext === 'png'
+        ? 'png'
+        : ext === 'jpg' || ext === 'jpeg'
         ? 'jpeg'
         : ext === 'webp'
         ? 'webp'
         : ext === 'bmp'
         ? 'bmp'
-        : 'png';
+        : 'psd';
+
+    if (format === 'psd') {
+      const psdBytes = serializeProjectToPsdUint8Array(canvasWidth, canvasHeight, layers);
+      const res = await saveImageWithBridge({
+        filePath,
+        suggestedName: fileName.endsWith('.psd') ? fileName : `${fileName.replace(/\.[^.]+$/, '')}.psd`,
+        psdBytes,
+        format: 'psd',
+      });
+      if (!res.canceled) {
+        if (res.fileName) setFileName(res.fileName);
+        if (res.filePath) setFilePath(res.filePath);
+        if (res.recent) setRecentPictures(res.recent);
+        setIsDirty(false);
+      }
+      return;
+    }
+
+    const flattenBg =
+      format === 'jpeg' || format === 'bmp' ? resolveBaseHexColor(color2) : undefined;
+    const comp = getCompositedCanvas(flattenBg);
     const dataUrl = encodeCanvasToFormat(comp, format);
     const res = await saveImageWithBridge({
       filePath,
@@ -433,13 +883,23 @@ export default function App() {
       if (res.recent) setRecentPictures(res.recent);
       setIsDirty(false);
     }
-  }, [getCompositedCanvas, fileName, filePath]);
+  }, [hasCanvas, fileName, filePath, canvasWidth, canvasHeight, layers, color2, getCompositedCanvas]);
 
   const handleExport = useCallback(
     async (format: ExportFormat) => {
-      // Non-destructive export: never alters active filePath, fileName, or dirty state
-      const comp = getCompositedCanvas();
-      if (!comp) return;
+      if (!hasCanvas) return;
+      if (format === 'psd') {
+        const psdBytes = serializeProjectToPsdUint8Array(canvasWidth, canvasHeight, layers);
+        await exportImageWithBridge({
+          suggestedName: `${fileName.replace(/\.[^.]+$/, '')}.psd`,
+          psdBytes,
+          format: 'psd',
+        });
+        return;
+      }
+      const flattenBg =
+        format === 'jpeg' || format === 'bmp' ? resolveBaseHexColor(color2) : undefined;
+      const comp = getCompositedCanvas(flattenBg);
       const dataUrl = encodeCanvasToFormat(comp, format);
       await exportImageWithBridge({
         suggestedName: fileName,
@@ -447,128 +907,567 @@ export default function App() {
         format,
       });
     },
-    [getCompositedCanvas, fileName]
+    [hasCanvas, canvasWidth, canvasHeight, layers, fileName, color2, getCompositedCanvas]
   );
 
-  // Selection & Clipboard Operations
-  const handleSelectAll = useCallback(() => {
-    if (!hasCanvas || !baseCanvasRef.current) return;
-    if (activeSelection) commitActiveSelection();
-    const base = baseCanvasRef.current;
-    const ctx = base.getContext('2d')!;
-    const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-    ctx.fillStyle = color2;
-    ctx.fillRect(0, 0, canvasWidth, canvasHeight);
-    setActiveSelection({
-      id: Date.now(),
+  // Layer Management Callbacks
+  const handleSelectLayer = (id: string) => {
+    setActiveLayerId(id);
+  };
+
+  const handleToggleLayerChecked = (id: string) => {
+    const next = layers.map((l) => (l.id === id ? { ...l, checked: !l.checked } : l));
+    setLayers(next);
+    const checkedUnlocked = next.filter((l) => l.checked && !l.locked).map((l) => l.id);
+    if (checkedUnlocked.length > 0) {
+      transformBackupRef.current = {
+        layers: layersToSnapshots(layers),
+        isNewPlacement: false,
+      };
+      setPendingLayerTransformIds(checkedUnlocked);
+    } else {
+      setPendingLayerTransformIds([]);
+    }
+    setRevision((r) => r + 1);
+  };
+
+  const handleToggleLayerLock = (id: string) => {
+    const next = layers.map((l) => (l.id === id ? { ...l, locked: !l.locked } : l));
+    setLayers(next);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, activeLayerId);
+    setRevision((r) => r + 1);
+  };
+
+  const handleToggleLayerVisible = (id: string) => {
+    const next = layers.map((l) => (l.id === id ? { ...l, visible: !l.visible } : l));
+    setLayers(next);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, activeLayerId);
+    setRevision((r) => r + 1);
+  };
+
+  const handleRenameLayer = (id: string, name: string) => {
+    const next = layers.map((l) => (l.id === id ? { ...l, name } : l));
+    setLayers(next);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, activeLayerId);
+  };
+
+  const handleChangeLayerBlendMode = (id: string, blendMode: BlendMode) => {
+    const next = layers.map((l) => (l.id === id ? { ...l, blendMode } : l));
+    setLayers(next);
+    setIsDirty(true);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, activeLayerId);
+    setRevision((r) => r + 1);
+  };
+
+  const handleChangeLayerOpacity = (id: string, opacity: number) => {
+    const next = layers.map((l) => (l.id === id ? { ...l, opacity } : l));
+    setLayers(next);
+    setIsDirty(true);
+    setRevision((r) => r + 1);
+  };
+
+  const handleNewLayer = () => {
+    if (!hasCanvas) return;
+    const c = document.createElement('canvas');
+    c.width = canvasWidth;
+    c.height = canvasHeight;
+    const newLayer: EditorLayer = {
+      id: `layer-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      name: `Layer ${layers.length}`,
+      kind: 'raster',
+      canvas: c,
       x: 0,
       y: 0,
       width: canvasWidth,
       height: canvasHeight,
+      rotationDeg: 0,
+      opacity: 1,
+      blendMode: 'normal',
+      visible: true,
+      locked: false,
+      checked: false,
+    };
+    const idx = layers.findIndex((l) => l.id === activeLayerId);
+    const next = [...layers];
+    next.splice(idx >= 0 ? idx + 1 : next.length, 0, newLayer);
+    setLayers(next);
+    setActiveLayerId(newLayer.id);
+    setIsDirty(true);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, newLayer.id);
+    setRevision((r) => r + 1);
+  };
+
+  const handleDeleteLayer = () => {
+    if (layers.length <= 1) return;
+    const checkedIds = layers.filter((l) => l.checked).map((l) => l.id);
+    const removeIds = checkedIds.length > 0 ? checkedIds : [activeLayerId];
+    const remaining = layers.filter((l) => !removeIds.includes(l.id));
+    if (remaining.length === 0) return;
+    const nextActive = remaining[remaining.length - 1].id;
+    setLayers(remaining);
+    setActiveLayerId(nextActive);
+    setPendingLayerTransformIds([]);
+    setIsDirty(true);
+    pushHistorySnapshot(remaining, canvasWidth, canvasHeight, colorMode, transparentCanvas, nextActive);
+    setRevision((r) => r + 1);
+  };
+
+  const handleDuplicateLayer = () => {
+    if (!activeLayer) return;
+    const dup: EditorLayer = {
+      ...activeLayer,
+      id: `layer-${Date.now()}-dup`,
+      name: `${activeLayer.name} Copy`,
+      canvas: cloneCanvasElement(activeLayer.canvas),
+      locked: false,
+      checked: false,
+    };
+    const idx = layers.findIndex((l) => l.id === activeLayer.id);
+    const next = [...layers];
+    next.splice(idx + 1, 0, dup);
+    setLayers(next);
+    setActiveLayerId(dup.id);
+    setIsDirty(true);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, dup.id);
+    setRevision((r) => r + 1);
+  };
+
+  const handleCopyLayer = () => {
+    if (!activeLayer) return;
+    setCopiedLayerSnapshot(layersToSnapshots([activeLayer])[0]);
+  };
+
+  const handlePasteLayer = () => {
+    if (!copiedLayerSnapshot || !hasCanvas) return;
+    const restored = snapshotsToLayers([copiedLayerSnapshot])[0];
+    restored.id = `layer-${Date.now()}-paste`;
+    restored.name = `${restored.name} Pasted`;
+    restored.locked = false;
+    restored.checked = false;
+    const idx = layers.findIndex((l) => l.id === activeLayerId);
+    const next = [...layers];
+    next.splice(idx >= 0 ? idx + 1 : next.length, 0, restored);
+    setLayers(next);
+    setActiveLayerId(restored.id);
+    setIsDirty(true);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, restored.id);
+    setRevision((r) => r + 1);
+  };
+
+  const handleMergeSelectedLayers = () => {
+    const selected = layers.filter((l) => l.checked);
+    const targets = selected.length >= 2 ? selected : layers;
+    if (targets.length < 2) return;
+    const mergedCanvas = compositeLayersToCanvas(canvasWidth, canvasHeight, targets);
+    const mergedLayer: EditorLayer = {
+      id: `layer-${Date.now()}-merged`,
+      name: targets[0].kind === 'canvas' ? 'Canvas' : 'Merged Layer',
+      kind: targets[0].kind === 'canvas' ? 'canvas' : 'raster',
+      canvas: mergedCanvas,
+      x: 0,
+      y: 0,
+      width: canvasWidth,
+      height: canvasHeight,
+      rotationDeg: 0,
+      opacity: 1,
+      blendMode: 'normal',
+      visible: true,
+      locked: false,
+      checked: false,
+    };
+    const firstIdx = layers.findIndex((l) => targets.some((t) => t.id === l.id));
+    const remaining = layers.filter((l) => !targets.some((t) => t.id === l.id));
+    remaining.splice(Math.max(0, firstIdx), 0, mergedLayer);
+    setLayers(remaining);
+    setActiveLayerId(mergedLayer.id);
+    setPendingLayerTransformIds([]);
+    setIsDirty(true);
+    pushHistorySnapshot(remaining, canvasWidth, canvasHeight, colorMode, transparentCanvas, mergedLayer.id);
+    setRevision((r) => r + 1);
+  };
+
+  const handleMergeVisibleLayers = () => {
+    const visible = layers.filter((l) => l.visible);
+    if (visible.length < 2) return;
+    const mergedCanvas = compositeLayersToCanvas(canvasWidth, canvasHeight, visible);
+    const mergedLayer: EditorLayer = {
+      id: `layer-${Date.now()}-merged-vis`,
+      name: 'Canvas',
+      kind: 'canvas',
+      canvas: mergedCanvas,
+      x: 0,
+      y: 0,
+      width: canvasWidth,
+      height: canvasHeight,
+      rotationDeg: 0,
+      opacity: 1,
+      blendMode: 'normal',
+      visible: true,
+      locked: false,
+      checked: false,
+    };
+    const hidden = layers.filter((l) => !l.visible);
+    const next = [mergedLayer, ...hidden];
+    setLayers(next);
+    setActiveLayerId(mergedLayer.id);
+    setPendingLayerTransformIds([]);
+    setIsDirty(true);
+    pushHistorySnapshot(next, canvasWidth, canvasHeight, colorMode, transparentCanvas, mergedLayer.id);
+    setRevision((r) => r + 1);
+  };
+
+  // Shape & Text Layer Creation
+  const handleCreateShapeLayer = useCallback(
+    (rect: Rect) => {
+      if (!hasCanvas) return;
+      const shapeCanvas = renderShapeToCanvas(
+        activeShapeId,
+        rect.width,
+        rect.height,
+        outlineStyle,
+        fillStyle,
+        penSize,
+        color1,
+        color2
+      );
+      const newLayer: EditorLayer = {
+        id: `layer-${Date.now()}-shape`,
+        name: `Shape ${layers.length}`,
+        kind: 'shape',
+        canvas: shapeCanvas,
+        x: rect.x,
+        y: rect.y,
+        width: shapeCanvas.width,
+        height: shapeCanvas.height,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        visible: true,
+        locked: false,
+        checked: false,
+        shapeMeta: {
+          shapeId: activeShapeId,
+          outlineStyle,
+          fillStyle,
+          strokeWidth: penSize,
+          color1,
+          color2,
+        },
+      };
+
+      transformBackupRef.current = {
+        layers: layersToSnapshots(layers),
+        isNewPlacement: true,
+      };
+      const idx = layers.findIndex((l) => l.id === activeLayerId);
+      const next = [...layers];
+      next.splice(idx >= 0 ? idx + 1 : next.length, 0, newLayer);
+      setLayers(next);
+      setActiveLayerId(newLayer.id);
+      setPendingLayerTransformIds([newLayer.id]);
+      setIsDirty(true);
+      setRevision((r) => r + 1);
+    },
+    [
+      hasCanvas,
+      activeShapeId,
+      outlineStyle,
+      fillStyle,
+      penSize,
+      color1,
+      color2,
+      layers,
+      activeLayerId,
+    ]
+  );
+
+  const handleCommitTextLayer = useCallback(
+    (x: number, y: number, content: string, editingLayerId?: string) => {
+      const meta: TextMeta = {
+        content,
+        ...textStyle,
+        color1,
+        color2,
+      };
+      const rendered = renderTextMetaToCanvas(meta);
+
+      if (editingLayerId) {
+        const next = layers.map((l) =>
+          l.id === editingLayerId
+            ? {
+                ...l,
+                canvas: rendered,
+                width: rendered.width,
+                height: rendered.height,
+                name: content.trim().slice(0, 18) || l.name,
+                textMeta: meta,
+              }
+            : l
+        );
+        setLayers(next);
+        setEditingTextLayerId(null);
+        setIsDirty(true);
+        pushHistorySnapshot(
+          next,
+          canvasWidth,
+          canvasHeight,
+          colorMode,
+          transparentCanvas,
+          editingLayerId
+        );
+        setRevision((r) => r + 1);
+        return;
+      }
+
+      const newLayer: EditorLayer = {
+        id: `layer-${Date.now()}-text`,
+        name: `Text: ${content.trim().slice(0, 14) || 'Label'}`,
+        kind: 'text',
+        canvas: rendered,
+        x,
+        y,
+        width: rendered.width,
+        height: rendered.height,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        visible: true,
+        locked: false,
+        checked: false,
+        textMeta: meta,
+      };
+      const idx = layers.findIndex((l) => l.id === activeLayerId);
+      const next = [...layers];
+      next.splice(idx >= 0 ? idx + 1 : next.length, 0, newLayer);
+      setLayers(next);
+      setActiveLayerId(newLayer.id);
+      setEditingTextLayerId(null);
+      setIsDirty(true);
+      pushHistorySnapshot(
+        next,
+        canvasWidth,
+        canvasHeight,
+        colorMode,
+        transparentCanvas,
+        newLayer.id
+      );
+      setRevision((r) => r + 1);
+    },
+    [
+      textStyle,
+      color1,
+      color2,
+      layers,
+      activeLayerId,
+      canvasWidth,
+      canvasHeight,
+      colorMode,
+      transparentCanvas,
+      pushHistorySnapshot,
+    ]
+  );
+
+  // Live update text layer styling when user changes Font/Size/B/I/U/S/Background in Text tab
+  const handleChangeTextStyle = (
+    patch: Partial<Omit<TextMeta, 'content' | 'color1' | 'color2'>>
+  ) => {
+    const nextStyle = { ...textStyle, ...patch };
+    setTextStyle(nextStyle);
+
+    if (activeLayer?.kind === 'text' && activeLayer.textMeta && !activeLayer.locked) {
+      const nextMeta: TextMeta = {
+        ...activeLayer.textMeta,
+        ...nextStyle,
+        color1,
+        color2,
+      };
+      const rendered = renderTextMetaToCanvas(nextMeta);
+      const next = layers.map((l) =>
+        l.id === activeLayer.id
+          ? {
+              ...l,
+              canvas: rendered,
+              width: rendered.width,
+              height: rendered.height,
+              textMeta: nextMeta,
+            }
+          : l
+      );
+      setLayers(next);
+      setIsDirty(true);
+      setRevision((r) => r + 1);
+    }
+  };
+
+  // Selection & Clipboard Operations
+  const handleSelectAll = useCallback(() => {
+    if (!hasCanvas || !activeLayer) return;
+    if (activeSelection) commitActiveSelection();
+    selectionBackupRef.current = layersToSnapshots(layers);
+    const ctx = activeLayer.canvas.getContext('2d')!;
+    const imageData = ctx.getImageData(
+      0,
+      0,
+      activeLayer.canvas.width,
+      activeLayer.canvas.height
+    );
+    if (transparentCanvas || activeLayer.kind !== 'canvas') {
+      ctx.clearRect(0, 0, activeLayer.canvas.width, activeLayer.canvas.height);
+    } else {
+      ctx.fillStyle = resolveBaseHexColor(color2);
+      ctx.fillRect(0, 0, activeLayer.canvas.width, activeLayer.canvas.height);
+    }
+    setActiveSelection({
+      id: Date.now(),
+      layerId: activeLayer.id,
+      x: activeLayer.x,
+      y: activeLayer.y,
+      width: activeLayer.canvas.width,
+      height: activeLayer.canvas.height,
+      displayWidth: activeLayer.width,
+      displayHeight: activeLayer.height,
       imageData,
       rotationDeg: 0,
       transparent: transparentSelection,
     });
-    pushHistorySnapshot();
+    pushHistorySnapshot(
+      layers,
+      canvasWidth,
+      canvasHeight,
+      colorMode,
+      transparentCanvas,
+      activeLayer.id
+    );
     setRevision((r) => r + 1);
   }, [
     hasCanvas,
+    activeLayer,
     activeSelection,
     commitActiveSelection,
-    canvasWidth,
-    canvasHeight,
+    layers,
+    transparentCanvas,
     color2,
     transparentSelection,
     pushHistorySnapshot,
+    canvasWidth,
+    canvasHeight,
+    colorMode,
   ]);
 
   const handleInvertSelection = useCallback(() => {
-    if (!hasCanvas || !activeSelection || !baseCanvasRef.current) return;
-    const base = baseCanvasRef.current;
-    const ctx = base.getContext('2d')!;
+    if (!hasCanvas || !activeSelection || !activeLayer) return;
+    const ctx = activeLayer.canvas.getContext('2d')!;
+    const w = activeLayer.canvas.width;
+    const h = activeLayer.canvas.height;
 
-    // Re-composite current selection back onto canvas first
-    const combined = getCompositedCanvas();
-    if (!combined) return;
-    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-    ctx.drawImage(combined, 0, 0);
-
-    // Build inverted mask over full canvas
-    const invMask = new Uint8Array(canvasWidth * canvasHeight);
+    const invMask = new Uint8Array(w * h);
     invMask.fill(1);
+    const ox = Math.round(activeSelection.x - activeLayer.x);
+    const oy = Math.round(activeSelection.y - activeLayer.y);
+
     for (let sy = 0; sy < activeSelection.height; sy++) {
-      const cy = activeSelection.y + sy;
-      if (cy < 0 || cy >= canvasHeight) continue;
+      const cy = oy + sy;
+      if (cy < 0 || cy >= h) continue;
       for (let sx = 0; sx < activeSelection.width; sx++) {
-        const cx = activeSelection.x + sx;
-        if (cx < 0 || cx >= canvasWidth) continue;
+        const cx = ox + sx;
+        if (cx < 0 || cx >= w) continue;
         const inside = activeSelection.mask
           ? activeSelection.mask[sy * activeSelection.width + sx] === 1
           : true;
-        if (inside) {
-          invMask[cy * canvasWidth + cx] = 0;
-        }
+        if (inside) invMask[cy * w + cx] = 0;
       }
     }
 
-    const fullData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-    const clearedBase = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-    const r2 = parseInt(color2.slice(1, 3), 16);
-    const g2 = parseInt(color2.slice(3, 5), 16);
-    const b2 = parseInt(color2.slice(5, 7), 16);
+    // Re-stamp activeSelection first
+    const off = document.createElement('canvas');
+    off.width = activeSelection.width;
+    off.height = activeSelection.height;
+    off.getContext('2d')!.putImageData(activeSelection.imageData, 0, 0);
+    ctx.drawImage(off, ox, oy, activeSelection.displayWidth, activeSelection.displayHeight);
+
+    const fullData = ctx.getImageData(0, 0, w, h);
+    const cleared = ctx.getImageData(0, 0, w, h);
+    const { r: r2, g: g2, b: b2 } = hexToRgb(color2);
+    const clearAlpha = transparentCanvas || activeLayer.kind !== 'canvas';
 
     for (let i = 0; i < invMask.length; i++) {
       if (invMask[i] === 1) {
-        clearedBase.data[i * 4] = r2;
-        clearedBase.data[i * 4 + 1] = g2;
-        clearedBase.data[i * 4 + 2] = b2;
-        clearedBase.data[i * 4 + 3] = 255;
+        if (clearAlpha) {
+          cleared.data[i * 4] = 0;
+          cleared.data[i * 4 + 1] = 0;
+          cleared.data[i * 4 + 2] = 0;
+          cleared.data[i * 4 + 3] = 0;
+        } else {
+          cleared.data[i * 4] = r2;
+          cleared.data[i * 4 + 1] = g2;
+          cleared.data[i * 4 + 2] = b2;
+          cleared.data[i * 4 + 3] = 255;
+        }
       }
     }
-    ctx.putImageData(clearedBase, 0, 0);
+    ctx.putImageData(cleared, 0, 0);
 
     setActiveSelection({
       id: Date.now(),
-      x: 0,
-      y: 0,
-      width: canvasWidth,
-      height: canvasHeight,
+      layerId: activeLayer.id,
+      x: activeLayer.x,
+      y: activeLayer.y,
+      width: w,
+      height: h,
+      displayWidth: w,
+      displayHeight: h,
       imageData: fullData,
       mask: invMask,
+      contourPath: traceMaskContourSvgPath(invMask, w, h, 1),
       rotationDeg: 0,
       transparent: transparentSelection,
     });
-    pushHistorySnapshot();
+    pushHistorySnapshot(layers, canvasWidth, canvasHeight, colorMode, transparentCanvas, activeLayer.id);
     setRevision((r) => r + 1);
   }, [
     hasCanvas,
     activeSelection,
-    getCompositedCanvas,
-    canvasWidth,
-    canvasHeight,
+    activeLayer,
     color2,
+    transparentCanvas,
     transparentSelection,
     pushHistorySnapshot,
+    layers,
+    canvasWidth,
+    canvasHeight,
+    colorMode,
   ]);
 
   const handleDeleteSelection = useCallback(() => {
     if (!activeSelection) return;
+    selectionBackupRef.current = null;
     setActiveSelection(null);
     setFreeHandRotateActive(false);
     setIsDirty(true);
-    pushHistorySnapshot();
+    pushHistorySnapshot(layers, canvasWidth, canvasHeight, colorMode, transparentCanvas, activeLayerId);
     setRevision((r) => r + 1);
-  }, [activeSelection, pushHistorySnapshot]);
+  }, [
+    activeSelection,
+    pushHistorySnapshot,
+    layers,
+    canvasWidth,
+    canvasHeight,
+    colorMode,
+    transparentCanvas,
+    activeLayerId,
+  ]);
 
   const handleCopy = useCallback(() => {
     if (!activeSelection) return;
-    setClipboardBuffer(
-      new ImageData(
-        new Uint8ClampedArray(activeSelection.imageData.data),
-        activeSelection.width,
-        activeSelection.height
-      )
-    );
+    const off = document.createElement('canvas');
+    off.width = Math.round(activeSelection.displayWidth);
+    off.height = Math.round(activeSelection.displayHeight);
+    const tmp = document.createElement('canvas');
+    tmp.width = activeSelection.width;
+    tmp.height = activeSelection.height;
+    tmp.getContext('2d')!.putImageData(activeSelection.imageData, 0, 0);
+    off.getContext('2d')!.drawImage(tmp, 0, 0, off.width, off.height);
+    setClipboardBuffer(off.getContext('2d')!.getImageData(0, 0, off.width, off.height));
   }, [activeSelection]);
 
   const handleCut = useCallback(() => {
@@ -580,16 +1479,21 @@ export default function App() {
   const handlePaste = useCallback(() => {
     if (!clipboardBuffer) return;
     if (!hasCanvas) {
-      createBlankCanvas(clipboardBuffer.width, clipboardBuffer.height);
-    } else if (activeSelection) {
-      commitActiveSelection();
+      createBlankCanvas(clipboardBuffer.width, clipboardBuffer.height, unit, colorMode, true);
+      return;
     }
+    if (activeSelection) commitActiveSelection();
+    const targetId = activeLayer?.id || layers[0]?.id || '';
+    selectionBackupRef.current = layersToSnapshots(layers);
     setActiveSelection({
       id: Date.now(),
+      layerId: targetId,
       x: 0,
       y: 0,
       width: clipboardBuffer.width,
       height: clipboardBuffer.height,
+      displayWidth: clipboardBuffer.width,
+      displayHeight: clipboardBuffer.height,
       imageData: new ImageData(
         new Uint8ClampedArray(clipboardBuffer.data),
         clipboardBuffer.width,
@@ -603,105 +1507,164 @@ export default function App() {
     clipboardBuffer,
     hasCanvas,
     createBlankCanvas,
+    unit,
+    colorMode,
     activeSelection,
     commitActiveSelection,
+    activeLayer,
+    layers,
     transparentSelection,
   ]);
 
   const handlePasteFromFile = useCallback(async () => {
     const res = await openImageWithBridge();
     if (res.canceled || !res.dataUrl) return;
-    const img = new Image();
-    img.onload = () => {
-      const w = img.naturalWidth || img.width;
-      const h = img.naturalHeight || img.height;
-      const tmp = document.createElement('canvas');
-      tmp.width = w;
-      tmp.height = h;
-      tmp.getContext('2d')!.drawImage(img, 0, 0);
-      const data = tmp.getContext('2d')!.getImageData(0, 0, w, h);
+    loadImageAsProjectOrLayer(
+      res.dataUrl,
+      res.fileName || 'Inserted Image.png',
+      res.filePath,
+      true
+    );
+  }, [loadImageAsProjectOrLayer]);
 
-      if (!hasCanvas) {
-        createBlankCanvas(w, h);
-      } else if (activeSelection) {
-        commitActiveSelection();
-      }
-      setActiveSelection({
-        id: Date.now(),
-        x: 0,
-        y: 0,
-        width: w,
-        height: h,
-        imageData: data,
-        rotationDeg: 0,
-        transparent: transparentSelection,
-      });
-      setRevision((r) => r + 1);
-    };
-    img.src = res.dataUrl;
-  }, [
-    hasCanvas,
-    createBlankCanvas,
-    activeSelection,
-    commitActiveSelection,
-    transparentSelection,
-  ]);
-
-  // Image Crop, Resize & Rotate
+  // Crop, Selection-Aware Resize & Rotate
   const handleCrop = useCallback(() => {
-    if (!activeSelection || !baseCanvasRef.current) return;
+    if (!activeSelection) return;
+    const nw = Math.max(1, Math.round(activeSelection.displayWidth));
+    const nh = Math.max(1, Math.round(activeSelection.displayHeight));
     const off = document.createElement('canvas');
     off.width = activeSelection.width;
     off.height = activeSelection.height;
     off.getContext('2d')!.putImageData(activeSelection.imageData, 0, 0);
 
-    const base = ensureBaseCanvas(
-      activeSelection.width,
-      activeSelection.height
-    );
+    const base = document.createElement('canvas');
+    base.width = nw;
+    base.height = nh;
     const ctx = base.getContext('2d')!;
-    ctx.fillStyle = color2;
-    ctx.fillRect(0, 0, base.width, base.height);
+    if (!transparentCanvas) {
+      ctx.fillStyle = resolveBaseHexColor(color2);
+      ctx.fillRect(0, 0, nw, nh);
+    }
     ctx.save();
-    ctx.translate(base.width / 2, base.height / 2);
+    ctx.translate(nw / 2, nh / 2);
     ctx.rotate((activeSelection.rotationDeg * Math.PI) / 180);
-    ctx.drawImage(off, -base.width / 2, -base.height / 2);
+    ctx.drawImage(off, -nw / 2, -nh / 2, nw, nh);
     ctx.restore();
 
-    setCanvasWidth(base.width);
-    setCanvasHeight(base.height);
+    const croppedLayer: EditorLayer = {
+      id: `layer-${Date.now()}-crop`,
+      name: 'Canvas',
+      kind: 'canvas',
+      canvas: base,
+      x: 0,
+      y: 0,
+      width: nw,
+      height: nh,
+      rotationDeg: 0,
+      opacity: 1,
+      blendMode: 'normal',
+      visible: true,
+      locked: false,
+      checked: false,
+    };
+    const nextLayers = [croppedLayer];
+    setLayers(nextLayers);
+    setActiveLayerId(croppedLayer.id);
+    setCanvasWidth(nw);
+    setCanvasHeight(nh);
     setActiveSelection(null);
     setFreeHandRotateActive(false);
     setIsDirty(true);
-    pushHistorySnapshot();
+    pushHistorySnapshot(nextLayers, nw, nh, colorMode, transparentCanvas, croppedLayer.id);
     setRevision((r) => r + 1);
-  }, [activeSelection, color2, pushHistorySnapshot]);
+  }, [activeSelection, transparentCanvas, color2, colorMode, pushHistorySnapshot]);
 
-  const applyCanvasResize = useCallback(
+  const applyCanvasOrSelectionResize = useCallback(
     (targetW: number, targetH: number, mode: ResizeFitMode = 'stretch') => {
-      if (!baseCanvasRef.current) return;
-      if (activeSelection) commitActiveSelection();
-      const resized = resizeCanvasContent(
-        baseCanvasRef.current,
-        targetW,
-        targetH,
-        mode,
-        color2
-      );
-      const base = ensureBaseCanvas(targetW, targetH);
-      base.getContext('2d')!.drawImage(resized, 0, 0);
+      // Selection-aware Resize: resize ONLY selected pixels without altering canvas size!
+      if (activeSelection) {
+        const resampled = resampleSelectionData(
+          activeSelection.imageData,
+          targetW,
+          targetH,
+          activeSelection.mask
+        );
+        setActiveSelection({
+          ...activeSelection,
+          width: targetW,
+          height: targetH,
+          displayWidth: targetW,
+          displayHeight: targetH,
+          imageData: resampled.imageData,
+          mask: resampled.mask,
+          contourPath: resampled.mask
+            ? traceMaskContourSvgPath(resampled.mask, targetW, targetH, 1)
+            : undefined,
+        });
+        setRevision((r) => r + 1);
+        return;
+      }
+
+      const sx = targetW / Math.max(1, canvasWidth);
+      const sy = targetH / Math.max(1, canvasHeight);
+      const nextLayers = layers.map((l) => {
+        if (l.kind === 'canvas') {
+          const resized = resizeCanvasContent(
+            l.canvas,
+            targetW,
+            targetH,
+            mode,
+            transparentCanvas ? null : resolveBaseHexColor(color2)
+          );
+          return {
+            ...l,
+            canvas: resized,
+            x: 0,
+            y: 0,
+            width: targetW,
+            height: targetH,
+          };
+        }
+        const nw = Math.max(1, Math.round(l.width * sx));
+        const nh = Math.max(1, Math.round(l.height * sy));
+        return {
+          ...l,
+          x: Math.round(l.x * sx),
+          y: Math.round(l.y * sy),
+          width: nw,
+          height: nh,
+        };
+      });
+
+      setLayers(nextLayers);
       setCanvasWidth(targetW);
       setCanvasHeight(targetH);
       setIsDirty(true);
-      pushHistorySnapshot();
+      pushHistorySnapshot(
+        nextLayers,
+        targetW,
+        targetH,
+        colorMode,
+        transparentCanvas,
+        activeLayerId
+      );
       setRevision((r) => r + 1);
     },
-    [activeSelection, commitActiveSelection, color2, pushHistorySnapshot]
+    [
+      activeSelection,
+      canvasWidth,
+      canvasHeight,
+      layers,
+      transparentCanvas,
+      color2,
+      colorMode,
+      activeLayerId,
+      pushHistorySnapshot,
+    ]
   );
 
   const rotateByExactAngle = useCallback(
     (deg: number) => {
-      if (!baseCanvasRef.current) return;
       if (activeSelection) {
         setActiveSelection({
           ...activeSelection,
@@ -710,44 +1673,82 @@ export default function App() {
         setRevision((r) => r + 1);
         return;
       }
+      if (pendingLayerTransformIds.length > 0) {
+        setLayers((prev) =>
+          prev.map((l) =>
+            pendingLayerTransformIds.includes(l.id)
+              ? { ...l, rotationDeg: l.rotationDeg + deg }
+              : l
+          )
+        );
+        setRevision((r) => r + 1);
+        return;
+      }
 
-      const src = baseCanvasRef.current;
       const rad = (deg * Math.PI) / 180;
       const absCos = Math.abs(Math.cos(rad));
       const absSin = Math.abs(Math.sin(rad));
-      const newW = Math.max(
-        1,
-        Math.round(src.width * absCos + src.height * absSin)
-      );
-      const newH = Math.max(
-        1,
-        Math.round(src.width * absSin + src.height * absCos)
-      );
+      const newW = Math.max(1, Math.round(canvasWidth * absCos + canvasHeight * absSin));
+      const newH = Math.max(1, Math.round(canvasWidth * absSin + canvasHeight * absCos));
 
-      const off = document.createElement('canvas');
-      off.width = newW;
-      off.height = newH;
-      const octx = off.getContext('2d')!;
-      octx.fillStyle = color2;
-      octx.fillRect(0, 0, newW, newH);
+      const comp = compositeLayersToCanvas(
+        canvasWidth,
+        canvasHeight,
+        layers,
+        transparentCanvas ? undefined : resolveBaseHexColor(color2)
+      );
+      const out = document.createElement('canvas');
+      out.width = newW;
+      out.height = newH;
+      const octx = out.getContext('2d')!;
+      if (!transparentCanvas) {
+        octx.fillStyle = resolveBaseHexColor(color2);
+        octx.fillRect(0, 0, newW, newH);
+      }
       octx.translate(newW / 2, newH / 2);
       octx.rotate(rad);
-      octx.drawImage(src, -src.width / 2, -src.height / 2);
+      octx.drawImage(comp, -canvasWidth / 2, -canvasHeight / 2);
 
-      const base = ensureBaseCanvas(newW, newH);
-      base.getContext('2d')!.drawImage(off, 0, 0);
+      const rotatedLayer: EditorLayer = {
+        id: `layer-${Date.now()}-rot`,
+        name: 'Canvas',
+        kind: 'canvas',
+        canvas: out,
+        x: 0,
+        y: 0,
+        width: newW,
+        height: newH,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        visible: true,
+        locked: false,
+        checked: false,
+      };
+      const next = [rotatedLayer];
+      setLayers(next);
+      setActiveLayerId(rotatedLayer.id);
       setCanvasWidth(newW);
       setCanvasHeight(newH);
       setIsDirty(true);
-      pushHistorySnapshot();
+      pushHistorySnapshot(next, newW, newH, colorMode, transparentCanvas, rotatedLayer.id);
       setRevision((r) => r + 1);
     },
-    [activeSelection, color2, pushHistorySnapshot]
+    [
+      activeSelection,
+      pendingLayerTransformIds,
+      canvasWidth,
+      canvasHeight,
+      layers,
+      transparentCanvas,
+      color2,
+      colorMode,
+      pushHistorySnapshot,
+    ]
   );
 
-  const flipCanvas = useCallback(
+  const flipCanvasOrSelection = useCallback(
     (axis: 'horizontal' | 'vertical') => {
-      if (!baseCanvasRef.current) return;
       if (activeSelection) {
         const off = document.createElement('canvas');
         off.width = activeSelection.width;
@@ -773,35 +1774,63 @@ export default function App() {
         return;
       }
 
-      const src = baseCanvasRef.current;
-      const off = document.createElement('canvas');
-      off.width = src.width;
-      off.height = src.height;
-      const octx = off.getContext('2d')!;
-      octx.translate(
-        axis === 'horizontal' ? src.width : 0,
-        axis === 'vertical' ? src.height : 0
-      );
-      octx.scale(axis === 'horizontal' ? -1 : 1, axis === 'vertical' ? -1 : 1);
-      octx.drawImage(src, 0, 0);
-
-      src.getContext('2d')!.clearRect(0, 0, src.width, src.height);
-      src.getContext('2d')!.drawImage(off, 0, 0);
+      const nextLayers = layers.map((l) => {
+        const off = document.createElement('canvas');
+        off.width = l.canvas.width;
+        off.height = l.canvas.height;
+        const octx = off.getContext('2d')!;
+        octx.translate(
+          axis === 'horizontal' ? off.width : 0,
+          axis === 'vertical' ? off.height : 0
+        );
+        octx.scale(axis === 'horizontal' ? -1 : 1, axis === 'vertical' ? -1 : 1);
+        octx.drawImage(l.canvas, 0, 0);
+        return {
+          ...l,
+          canvas: off,
+          x: axis === 'horizontal' ? canvasWidth - (l.x + l.width) : l.x,
+          y: axis === 'vertical' ? canvasHeight - (l.y + l.height) : l.y,
+        };
+      });
+      setLayers(nextLayers);
       setIsDirty(true);
-      pushHistorySnapshot();
+      pushHistorySnapshot(
+        nextLayers,
+        canvasWidth,
+        canvasHeight,
+        colorMode,
+        transparentCanvas,
+        activeLayerId
+      );
       setRevision((r) => r + 1);
     },
-    [activeSelection, pushHistorySnapshot]
+    [
+      activeSelection,
+      layers,
+      canvasWidth,
+      canvasHeight,
+      colorMode,
+      transparentCanvas,
+      activeLayerId,
+      pushHistorySnapshot,
+    ]
   );
 
   const handleEnableFreeHandRotate = useCallback(() => {
     if (!hasCanvas) return;
-    if (!activeSelection) {
-      // Lift entire canvas into a rotatable selection cleanly
-      handleSelectAll();
+    if (!activeSelection && pendingLayerTransformIds.length === 0) {
+      if (activeLayer && !activeLayer.locked && activeLayer.kind !== 'canvas') {
+        transformBackupRef.current = {
+          layers: layersToSnapshots(layers),
+          isNewPlacement: false,
+        };
+        setPendingLayerTransformIds([activeLayer.id]);
+      } else {
+        handleSelectAll();
+      }
     }
     setFreeHandRotateActive(true);
-  }, [hasCanvas, activeSelection, handleSelectAll]);
+  }, [hasCanvas, activeSelection, pendingLayerTransformIds, activeLayer, layers, handleSelectAll]);
 
   // Select by Resolution workflow
   const handleConfirmSelectByResolution = useCallback(
@@ -812,8 +1841,8 @@ export default function App() {
       autoResizeOriginal: boolean
     ) => {
       setActiveModal(null);
-      if (!hasCanvas || !baseCanvasRef.current) {
-        createBlankCanvas(reqWidth, reqHeight);
+      if (!hasCanvas) {
+        createBlankCanvas(reqWidth, reqHeight, unit, colorMode, true);
         setResolutionPreview({
           x: 0,
           y: 0,
@@ -825,40 +1854,23 @@ export default function App() {
       }
 
       if (activeSelection) commitActiveSelection();
+      if (pendingLayerTransformIds.length > 0) commitLayerTransform();
 
       let nextW = canvasWidth;
       let nextH = canvasHeight;
 
-      // Proportionally enlarge original image just enough if requested dimensions exceed it
       if (autoResizeOriginal && (reqWidth > canvasWidth || reqHeight > canvasHeight)) {
         const scale = Math.max(reqWidth / canvasWidth, reqHeight / canvasHeight);
         nextW = Math.max(reqWidth, Math.ceil(canvasWidth * scale));
         nextH = Math.max(reqHeight, Math.ceil(canvasHeight * scale));
-
-        const enlarged = resizeCanvasContent(
-          baseCanvasRef.current,
-          nextW,
-          nextH,
-          'stretch',
-          color2
-        );
-        const base = ensureBaseCanvas(nextW, nextH);
-        base.getContext('2d')!.drawImage(enlarged, 0, 0);
-        setCanvasWidth(nextW);
-        setCanvasHeight(nextH);
-        setIsDirty(true);
-        pushHistorySnapshot();
-        setRevision((r) => r + 1);
+        applyCanvasOrSelectionResize(nextW, nextH, 'stretch');
       }
 
       const clampedW = Math.min(reqWidth, nextW);
       const clampedH = Math.min(reqHeight, nextH);
-      const startX = Math.max(0, Math.round((nextW - clampedW) / 2));
-      const startY = Math.max(0, Math.round((nextH - clampedH) / 2));
-
       setResolutionPreview({
-        x: startX,
-        y: startY,
+        x: Math.max(0, Math.round((nextW - clampedW) / 2)),
+        y: Math.max(0, Math.round((nextH - clampedH) / 2)),
         width: clampedW,
         height: clampedH,
         aspectRatioLabel,
@@ -867,31 +1879,52 @@ export default function App() {
     [
       hasCanvas,
       createBlankCanvas,
+      unit,
+      colorMode,
       activeSelection,
       commitActiveSelection,
+      pendingLayerTransformIds,
+      commitLayerTransform,
       canvasWidth,
       canvasHeight,
-      color2,
-      pushHistorySnapshot,
+      applyCanvasOrSelectionResize,
     ]
   );
 
   const handleCommitResolutionPreview = useCallback(() => {
-    if (!resolutionPreview || !baseCanvasRef.current) return;
-    const base = baseCanvasRef.current;
-    const ctx = base.getContext('2d')!;
+    if (!resolutionPreview || !activeLayer) return;
     const { x, y, width, height } = resolutionPreview;
+    selectionBackupRef.current = layersToSnapshots(layers);
 
-    const imageData = ctx.getImageData(x, y, width, height);
-    ctx.fillStyle = color2;
-    ctx.fillRect(x, y, width, height);
+    // Extract from active unlocked layer (or composite if base layer is locked)
+    const targetLayer = !activeLayer.locked
+      ? activeLayer
+      : layers.find((l) => !l.locked) || activeLayer;
+    const ctx = targetLayer.canvas.getContext('2d')!;
+    const lx = Math.max(0, Math.round(x - targetLayer.x));
+    const ly = Math.max(0, Math.round(y - targetLayer.y));
+    const maxW = Math.max(1, Math.min(width, targetLayer.canvas.width - lx));
+    const maxH = Math.max(1, Math.min(height, targetLayer.canvas.height - ly));
+    const imageData = ctx.getImageData(lx, ly, maxW, maxH);
+
+    if (!targetLayer.locked) {
+      if (transparentCanvas || targetLayer.kind !== 'canvas') {
+        ctx.clearRect(lx, ly, maxW, maxH);
+      } else {
+        ctx.fillStyle = resolveBaseHexColor(color2);
+        ctx.fillRect(lx, ly, maxW, maxH);
+      }
+    }
 
     setActiveSelection({
       id: Date.now(),
-      x,
-      y,
-      width,
-      height,
+      layerId: targetLayer.id,
+      x: targetLayer.x + lx,
+      y: targetLayer.y + ly,
+      width: maxW,
+      height: maxH,
+      displayWidth: maxW,
+      displayHeight: maxH,
       imageData,
       rotationDeg: 0,
       transparent: transparentSelection,
@@ -899,16 +1932,28 @@ export default function App() {
     setResolutionPreview(null);
     setSelectedShapeTool('rect');
     setActiveTool('rect');
-    pushHistorySnapshot();
+    pushHistorySnapshot(
+      layers,
+      canvasWidth,
+      canvasHeight,
+      colorMode,
+      transparentCanvas,
+      targetLayer.id
+    );
     setRevision((r) => r + 1);
   }, [
     resolutionPreview,
+    activeLayer,
+    layers,
+    transparentCanvas,
     color2,
     transparentSelection,
     pushHistorySnapshot,
+    canvasWidth,
+    canvasHeight,
+    colorMode,
   ]);
 
-  // Fullscreen toggle (Electron IPC or Browser Fullscreen API)
   const handleToggleFullscreen = useCallback(async () => {
     if (isElectronEnv() && window.desktopBridge) {
       const next = await window.desktopBridge.toggleFullscreen();
@@ -928,7 +1973,7 @@ export default function App() {
     }
   }, []);
 
-  // Global Keyboard Shortcuts & Select by Resolution Preview Keys
+  // Universal Keyboard Shortcuts (Enter confirms, Esc cancels across previews/selections/transforms)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -940,7 +1985,6 @@ export default function App() {
 
       if (activeModal) return;
 
-      // Temporary Preview Mode controls take precedence when not typing
       if (resolutionPreview && !isTyping) {
         if (e.key === 'Enter') {
           e.preventDefault();
@@ -960,25 +2004,14 @@ export default function App() {
         ) {
           e.preventDefault();
           const step = e.shiftKey ? 10 : 1;
-          let dx = 0;
-          let dy = 0;
-          if (e.key === 'ArrowLeft') dx = -step;
-          if (e.key === 'ArrowRight') dx = step;
-          if (e.key === 'ArrowUp') dy = -step;
-          if (e.key === 'ArrowDown') dy = step;
-
+          const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+          const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
           setResolutionPreview((prev) =>
             prev
               ? {
                   ...prev,
-                  x: Math.max(
-                    0,
-                    Math.min(canvasWidth - prev.width, prev.x + dx)
-                  ),
-                  y: Math.max(
-                    0,
-                    Math.min(canvasHeight - prev.height, prev.y + dy)
-                  ),
+                  x: Math.max(0, Math.min(canvasWidth - prev.width, prev.x + dx)),
+                  y: Math.max(0, Math.min(canvasHeight - prev.height, prev.y + dy)),
                 }
               : null
           );
@@ -988,8 +2021,18 @@ export default function App() {
 
       if (isTyping) return;
 
-      // Active selection arrow key nudging & Delete
+      // Active Selection Enter / Esc / Delete / Nudge
       if (activeSelection) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitActiveSelection();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelActiveSelection();
+          return;
+        }
         if (e.key === 'Delete') {
           e.preventDefault();
           handleDeleteSelection();
@@ -1026,6 +2069,20 @@ export default function App() {
         }
       }
 
+      // Pending Layer Transform Enter / Esc
+      if (pendingLayerTransformIds.length > 0) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitLayerTransform();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelLayerTransform();
+          return;
+        }
+      }
+
       if (e.key === 'F11') {
         e.preventDefault();
         handleToggleFullscreen();
@@ -1036,7 +2093,7 @@ export default function App() {
         const key = e.key.toLowerCase();
         if (key === 'n') {
           e.preventDefault();
-          createBlankCanvas(355, 600);
+          setActiveModal('canvasPropertiesNew');
         } else if (key === 'o') {
           e.preventDefault();
           handleOpenFile();
@@ -1085,11 +2142,15 @@ export default function App() {
     canvasWidth,
     canvasHeight,
     activeSelection,
+    pendingLayerTransformIds,
     hasCanvas,
     handleCommitResolutionPreview,
+    commitActiveSelection,
+    cancelActiveSelection,
+    commitLayerTransform,
+    cancelLayerTransform,
     handleDeleteSelection,
     handleToggleFullscreen,
-    createBlankCanvas,
     handleOpenFile,
     handleSave,
     handleUndo,
@@ -1100,65 +2161,87 @@ export default function App() {
     handleSelectAll,
   ]);
 
-  // Helper for Canvas Properties modal Apply
   const handleApplyCanvasProperties = (
     newW: number,
     newH: number,
     nextUnit: CanvasUnit,
-    nextColorMode: ColorMode
+    nextColorMode: ColorMode,
+    nextTransparent: boolean,
+    forceNew: boolean
   ) => {
     setActiveModal(null);
-    if (!hasCanvas) {
-      createBlankCanvas(newW, newH, nextUnit, nextColorMode);
+    if (forceNew || !hasCanvas) {
+      createBlankCanvas(newW, newH, nextUnit, nextColorMode, nextTransparent);
       return;
     }
+
     if (activeSelection) commitActiveSelection();
-    const base = baseCanvasRef.current!;
-    const out = document.createElement('canvas');
-    out.width = newW;
-    out.height = newH;
-    const octx = out.getContext('2d')!;
-    octx.fillStyle = color2;
-    octx.fillRect(0, 0, newW, newH);
-    octx.drawImage(base, 0, 0);
+    if (pendingLayerTransformIds.length > 0) commitLayerTransform();
 
-    if (nextColorMode === 'Black and white') {
-      const img = octx.getImageData(0, 0, newW, newH);
-      octx.putImageData(
-        applyColorModeToImageData(img, 'Black and white'),
-        0,
-        0
-      );
-    }
+    const nextLayers = layers.map((l) => {
+      if (l.kind === 'canvas') {
+        const c = document.createElement('canvas');
+        c.width = newW;
+        c.height = newH;
+        const ctx = c.getContext('2d')!;
+        if (!nextTransparent) {
+          ctx.fillStyle = resolveBaseHexColor(color2);
+          ctx.fillRect(0, 0, newW, newH);
+        }
+        ctx.drawImage(l.canvas, 0, 0);
+        if (nextColorMode === 'Black and white') {
+          const img = ctx.getImageData(0, 0, newW, newH);
+          ctx.putImageData(applyColorModeToImageData(img, 'Black and white'), 0, 0);
+        }
+        return { ...l, canvas: c, width: newW, height: newH };
+      }
+      if (nextColorMode === 'Black and white') {
+        const copy = cloneCanvasElement(l.canvas);
+        const ctx = copy.getContext('2d')!;
+        const img = ctx.getImageData(0, 0, copy.width, copy.height);
+        ctx.putImageData(applyColorModeToImageData(img, 'Black and white'), 0, 0);
+        return { ...l, canvas: copy };
+      }
+      return l;
+    });
 
-    const target = ensureBaseCanvas(newW, newH);
-    target.getContext('2d')!.drawImage(out, 0, 0);
-
+    setLayers(nextLayers);
     setCanvasWidth(newW);
     setCanvasHeight(newH);
     setUnit(nextUnit);
     setColorMode(nextColorMode);
+    setTransparentCanvas(nextTransparent);
     setIsDirty(true);
-    pushHistorySnapshot(nextColorMode);
+    pushHistorySnapshot(
+      nextLayers,
+      newW,
+      newH,
+      nextColorMode,
+      nextTransparent,
+      activeLayerId
+    );
     setRevision((r) => r + 1);
   };
 
-  // Resolution Calculator Create Canvas behavior
-  const handleCalculatorCreateCanvas = (width: number, height: number) => {
+  const handleCalculatorCreateCanvas = (
+    width: number,
+    height: number,
+    nextTransparent: boolean
+  ) => {
     setActiveModal(null);
     if (!hasCanvas) {
-      createBlankCanvas(width, height);
+      createBlankCanvas(width, height, unit, colorMode, nextTransparent);
       if (!isElectronEnv()) {
         setRecentPictures(
           pushBrowserRecentPicture({
-            fileName: `Canvas_${width}x${height}.png`,
+            fileName: `Canvas_${width}x${height}.psd`,
             updatedAt: Date.now(),
           })
         );
       }
       return;
     }
-    setPendingCalcSize({ width, height });
+    setPendingCalcSize({ width, height, transparent: nextTransparent });
     setActiveModal('calculatorConflict');
   };
 
@@ -1166,25 +2249,37 @@ export default function App() {
     ? {
         x: activeSelection.x,
         y: activeSelection.y,
-        width: activeSelection.width,
-        height: activeSelection.height,
+        width: Math.round(activeSelection.displayWidth),
+        height: Math.round(activeSelection.displayHeight),
       }
     : null;
 
-  return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#CFD6E5] dark:bg-[#12151A] text-[#1E1E1E] dark:text-slate-100">
-      {showSplash && (
-        <SplashScreen
-          theme={theme}
-          onComplete={() => setShowSplash(false)}
-        />
-      )}
+  // Standalone 3-second splash screen rendered BEFORE the editor workspace appears
+  if (showSplash) {
+    return <SplashScreen theme={theme} onComplete={() => setShowSplash(false)} />;
+  }
 
+  return (
+    <div
+      className="h-screen w-screen flex flex-col overflow-hidden bg-[#CFD6E5] dark:bg-[#12151A] text-[#1E1E1E] dark:text-slate-100"
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer?.files?.length) {
+          handleDropFiles(e.dataTransfer.files);
+        }
+      }}
+    >
       <TopRibbon
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
         activeTab={activeTab}
         onTabChange={setActiveTab}
+        showTextTab={showTextTab}
         fileMenuOpen={fileMenuOpen}
         onToggleFileMenu={() => setFileMenuOpen((v) => !v)}
         hasCanvas={hasCanvas}
@@ -1205,40 +2300,80 @@ export default function App() {
         transparentSelection={transparentSelection}
         onSelectTool={(t) => {
           if (activeSelection && t !== activeTool) commitActiveSelection();
+          if (pendingLayerTransformIds.length > 0 && t !== activeTool) commitLayerTransform();
           setActiveTool(t);
+          if (t === 'text') setActiveTab('text');
+          else if (activeTab === 'text') setActiveTab('home');
         }}
         onSelectShape={(shape) => {
           if (activeSelection) commitActiveSelection();
           setSelectedShapeTool(shape);
           setActiveTool(shape);
+          if (activeTab === 'text') setActiveTab('home');
         }}
         onSelectAll={handleSelectAll}
         onInvertSelection={handleInvertSelection}
         onDeleteSelection={handleDeleteSelection}
-        onToggleTransparentSelection={() =>
-          setTransparentSelection((v) => !v)
-        }
+        onToggleTransparentSelection={() => setTransparentSelection((v) => !v)}
         onOpenModal={(m) => setActiveModal(m)}
         onCrop={handleCrop}
         onFreeHandRotate={handleEnableFreeHandRotate}
         onRotateRight90={() => rotateByExactAngle(90)}
         onRotateLeft90={() => rotateByExactAngle(-90)}
         onRotate180={() => rotateByExactAngle(180)}
-        onFlipVertical={() => flipCanvas('vertical')}
-        onFlipHorizontal={() => flipCanvas('horizontal')}
+        onFlipVertical={() => flipCanvasOrSelection('vertical')}
+        onFlipHorizontal={() => flipCanvasOrSelection('horizontal')}
         penSize={penSize}
         onPenSizeChange={setPenSize}
         tolerance={tolerance}
         onToleranceChange={setTolerance}
+        activeBrush={activeBrush}
+        onSelectBrush={(b) => {
+          setActiveBrush(b);
+          setActiveTool('brush');
+          if (activeTab === 'text') setActiveTab('home');
+        }}
+        activeShapeId={activeShapeId}
+        onPickShape={(id) => {
+          setActiveShapeId(id);
+          setActiveTool('shape');
+          if (activeTab === 'text') setActiveTab('home');
+        }}
+        outlineStyle={outlineStyle}
+        onOutlineStyleChange={setOutlineStyle}
+        fillStyle={fillStyle}
+        onFillStyleChange={setFillStyle}
+        colorMode={colorMode}
         color1={color1}
         color2={color2}
         activeColorSlot={activeColorSlot}
         onActiveColorSlotChange={setActiveColorSlot}
-        onPickPaletteColor={(hex, forceSlot) => {
+        onPickPaletteColor={(val, forceSlot) => {
           const target = forceSlot ?? activeColorSlot;
-          if (target === 1) setColor1(hex);
-          else setColor2(hex);
+          if (target === 1) setColor1(val);
+          else setColor2(val);
         }}
+        onLoadPictureLayer={handlePasteFromFile}
+        layers={layers}
+        activeLayerId={activeLayerId}
+        revision={revision}
+        hasCopiedLayer={Boolean(copiedLayerSnapshot)}
+        onSelectLayer={handleSelectLayer}
+        onToggleLayerChecked={handleToggleLayerChecked}
+        onToggleLayerLock={handleToggleLayerLock}
+        onToggleLayerVisible={handleToggleLayerVisible}
+        onRenameLayer={handleRenameLayer}
+        onChangeLayerBlendMode={handleChangeLayerBlendMode}
+        onChangeLayerOpacity={handleChangeLayerOpacity}
+        onNewLayer={handleNewLayer}
+        onDeleteLayer={handleDeleteLayer}
+        onDuplicateLayer={handleDuplicateLayer}
+        onCopyLayer={handleCopyLayer}
+        onPasteLayer={handlePasteLayer}
+        onMergeSelectedLayers={handleMergeSelectedLayers}
+        onMergeVisibleLayers={handleMergeVisibleLayers}
+        textStyle={textStyle}
+        onChangeTextStyle={handleChangeTextStyle}
         onZoomIn={() => setZoom((z) => Math.min(8, +(z + 0.25).toFixed(2)))}
         onZoomOut={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
         onZoomReset={() => setZoom(1)}
@@ -1259,14 +2394,12 @@ export default function App() {
           hasCanvas={hasCanvas}
           recentPictures={recentPictures}
           onClose={() => setFileMenuOpen(false)}
-          onNew={() => createBlankCanvas(355, 600)}
+          onNew={() => setActiveModal('canvasPropertiesNew')}
           onOpen={handleOpenFile}
           onSave={handleSave}
           onExport={handleExport}
           onOpenCanvasProperties={() => setActiveModal('canvasProperties')}
-          onOpenResolutionCalculator={() =>
-            setActiveModal('resolutionCalculator')
-          }
+          onOpenResolutionCalculator={() => setActiveModal('resolutionCalculator')}
           onOpenShortcutKeys={() => setActiveModal('shortcutKeys')}
           onOpenRecent={handleOpenRecent}
         />
@@ -1277,7 +2410,7 @@ export default function App() {
         {!hasCanvas ? (
           <EmptyWorkspace
             recentPictures={recentPictures}
-            onNewCanvas={() => createBlankCanvas(355, 600)}
+            onNewCanvas={() => setActiveModal('canvasPropertiesNew')}
             onOpenImage={handleOpenFile}
             onOpenCalculator={() => setActiveModal('resolutionCalculator')}
             onOpenProperties={() => setActiveModal('canvasProperties')}
@@ -1312,13 +2445,19 @@ export default function App() {
               )}
 
               <CanvasWorkspace
-                baseCanvasRef={baseCanvasRef}
+                layers={layers}
+                activeLayerId={activeLayerId}
                 canvasWidth={canvasWidth}
                 canvasHeight={canvasHeight}
+                transparentCanvas={transparentCanvas}
                 revision={revision}
                 zoom={zoom}
                 showGridlines={showGridlines}
                 activeTool={activeTool}
+                activeBrush={activeBrush}
+                activeShapeId={activeShapeId}
+                outlineStyle={outlineStyle}
+                fillStyle={fillStyle}
                 penSize={penSize}
                 tolerance={tolerance}
                 color1={color1}
@@ -1326,13 +2465,49 @@ export default function App() {
                 activeColorSlot={activeColorSlot}
                 transparentSelection={transparentSelection}
                 activeSelection={activeSelection}
+                pendingLayerTransformIds={pendingLayerTransformIds}
                 freeHandRotateActive={freeHandRotateActive}
                 resolutionPreview={resolutionPreview}
+                textStyle={textStyle}
                 onCursorMove={setCursorPos}
                 onScrollChange={(left, top) => setScrollOffset({ left, top })}
-                onCanvasMutated={handleCanvasMutated}
-                onSetSelection={setActiveSelection}
+                onLayerMutated={handleLayerMutated}
+                onEnsureDrawableLayer={handleEnsureDrawableLayer}
+                onUnlockActiveLayer={() => {
+                  if (activeLayer?.locked) handleToggleLayerLock(activeLayer.id);
+                }}
+                onSetSelection={handleSetSelection}
                 onCommitSelection={commitActiveSelection}
+                onCancelSelection={cancelActiveSelection}
+                onCreateShapeLayer={handleCreateShapeLayer}
+                onUpdateTransformLayers={(updater, targetIds) => {
+                  setLayers((prev) =>
+                    prev.map((l) => (targetIds.includes(l.id) ? updater(l) : l))
+                  );
+                  setRevision((r) => r + 1);
+                }}
+                onCommitLayerTransform={commitLayerTransform}
+                onCancelLayerTransform={cancelLayerTransform}
+                onCommitTextLayer={handleCommitTextLayer}
+                onStartEditTextLayer={(layer) => {
+                  setActiveLayerId(layer.id);
+                  setEditingTextLayerId(layer.id);
+                  setActiveTool('text');
+                  setActiveTab('text');
+                  if (layer.textMeta) {
+                    setTextStyle({
+                      fontFamily: layer.textMeta.fontFamily,
+                      fontSize: layer.textMeta.fontSize,
+                      bold: layer.textMeta.bold,
+                      italic: layer.textMeta.italic,
+                      underline: layer.textMeta.underline,
+                      strikethrough: layer.textMeta.strikethrough,
+                      backgroundMode: layer.textMeta.backgroundMode,
+                    });
+                    setColor1(layer.textMeta.color1);
+                    setColor2(layer.textMeta.color2);
+                  }
+                }}
                 onUpdateResolutionPreview={setResolutionPreview}
                 onCommitResolutionPreview={handleCommitResolutionPreview}
                 onPickColor={(hex, slot) => {
@@ -1340,11 +2515,10 @@ export default function App() {
                   else setColor2(hex);
                 }}
                 onZoomStep={(delta) =>
-                  setZoom((z) =>
-                    Math.max(0.25, Math.min(8, +(z + delta).toFixed(2)))
-                  )
+                  setZoom((z) => Math.max(0.25, Math.min(8, +(z + delta).toFixed(2))))
                 }
                 onExitFreeHandRotate={() => setFreeHandRotateActive(false)}
+                onDropFiles={handleDropFiles}
               />
             </div>
           </div>
@@ -1352,7 +2526,10 @@ export default function App() {
 
         {showThumbnail && hasCanvas && (
           <ThumbnailWindow
-            sourceCanvas={baseCanvasRef.current}
+            layers={layers}
+            activeSelection={activeSelection}
+            transparentSelection={transparentSelection}
+            color2={color2}
             revision={revision}
             width={canvasWidth}
             height={canvasHeight}
@@ -1376,20 +2553,43 @@ export default function App() {
           zoom={zoom}
           onZoomChange={setZoom}
           onZoomIn={() => setZoom((z) => Math.min(8, +(z + 0.25).toFixed(2)))}
-          onZoomOut={() =>
-            setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))
-          }
+          onZoomOut={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
         />
       )}
 
-      {/* Specialized Modals */}
-      {activeModal === 'canvasProperties' && (
+      {/* Modals */}
+      {(activeModal === 'canvasProperties' || activeModal === 'canvasPropertiesNew') && (
         <CanvasPropertiesModal
-          initialWidth={hasCanvas ? canvasWidth : 1920}
-          initialHeight={hasCanvas ? canvasHeight : 1080}
+          isNewMode={activeModal === 'canvasPropertiesNew'}
+          initialWidth={
+            activeModal === 'canvasPropertiesNew'
+              ? DEFAULT_WIDTH
+              : hasCanvas
+              ? canvasWidth
+              : DEFAULT_WIDTH
+          }
+          initialHeight={
+            activeModal === 'canvasPropertiesNew'
+              ? DEFAULT_HEIGHT
+              : hasCanvas
+              ? canvasHeight
+              : DEFAULT_HEIGHT
+          }
           initialUnit={unit}
-          initialColorMode={colorMode}
-          onApply={handleApplyCanvasProperties}
+          initialColorMode={activeModal === 'canvasPropertiesNew' ? 'Color' : colorMode}
+          initialTransparent={
+            activeModal === 'canvasPropertiesNew' ? true : transparentCanvas
+          }
+          onApply={(w, h, u, cm, tr) =>
+            handleApplyCanvasProperties(
+              w,
+              h,
+              u,
+              cm,
+              tr,
+              activeModal === 'canvasPropertiesNew'
+            )
+          }
           onClose={() => setActiveModal(null)}
         />
       )}
@@ -1408,12 +2608,18 @@ export default function App() {
           currentWidth={canvasWidth}
           currentHeight={canvasHeight}
           onReplace={() => {
-            createBlankCanvas(pendingCalcSize.width, pendingCalcSize.height);
+            createBlankCanvas(
+              pendingCalcSize.width,
+              pendingCalcSize.height,
+              unit,
+              colorMode,
+              pendingCalcSize.transparent
+            );
             setPendingCalcSize(null);
             setActiveModal(null);
           }}
           onResize={(mode) => {
-            applyCanvasResize(
+            applyCanvasOrSelectionResize(
               pendingCalcSize.width,
               pendingCalcSize.height,
               mode
@@ -1430,11 +2636,16 @@ export default function App() {
 
       {activeModal === 'resize' && hasCanvas && (
         <ResizeModal
-          currentWidth={canvasWidth}
-          currentHeight={canvasHeight}
+          isSelectionResize={Boolean(activeSelection)}
+          currentWidth={
+            activeSelection ? Math.round(activeSelection.displayWidth) : canvasWidth
+          }
+          currentHeight={
+            activeSelection ? Math.round(activeSelection.displayHeight) : canvasHeight
+          }
           onApply={(w, h) => {
             setActiveModal(null);
-            applyCanvasResize(w, h, 'stretch');
+            applyCanvasOrSelectionResize(w, h, 'stretch');
           }}
           onClose={() => setActiveModal(null)}
         />

@@ -1,14 +1,16 @@
 export type ThemeMode = 'light' | 'dark';
 
-export type RibbonTab = 'home' | 'view';
+export type RibbonTab = 'home' | 'view' | 'text';
 
 export type DrawTool =
   | 'pencil'
+  | 'brush'
   | 'fill'
   | 'text'
   | 'eraser'
   | 'eyedropper'
-  | 'magnifier';
+  | 'magnifier'
+  | 'shape';
 
 export type SelectionTool =
   | 'rect'
@@ -19,9 +21,82 @@ export type SelectionTool =
 
 export type ActiveTool = DrawTool | SelectionTool;
 
+export type BrushType =
+  | 'standard'
+  | 'calligraphy1'
+  | 'calligraphy2'
+  | 'airbrush'
+  | 'oil'
+  | 'crayon'
+  | 'marker'
+  | 'naturalPencil'
+  | 'watercolor';
+
+export type TextureStyle =
+  | 'none'
+  | 'solid'
+  | 'crayon'
+  | 'marker'
+  | 'oil'
+  | 'naturalPencil'
+  | 'watercolor';
+
+export type BlendMode =
+  | 'normal'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'difference'
+  | 'exclusion';
+
+export type LayerKind = 'canvas' | 'raster' | 'image' | 'shape' | 'text';
+
+export interface TextMeta {
+  content: string;
+  fontFamily: string;
+  fontSize: number;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strikethrough: boolean;
+  backgroundMode: 'opaque' | 'transparent';
+  color1: string;
+  color2: string;
+}
+
+export interface ShapeMeta {
+  shapeId: string;
+  outlineStyle: TextureStyle;
+  fillStyle: TextureStyle;
+  strokeWidth: number;
+  color1: string;
+  color2: string;
+}
+
+export interface EditorLayer {
+  id: string;
+  name: string;
+  kind: LayerKind;
+  canvas: HTMLCanvasElement;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotationDeg: number;
+  opacity: number; // 0 to 1
+  blendMode: BlendMode;
+  visible: boolean;
+  locked: boolean;
+  checked: boolean;
+  textMeta?: TextMeta;
+  shapeMeta?: ShapeMeta;
+}
+
 export type CanvasUnit = 'Pixels' | 'Inches' | 'Centimeters';
 export type ColorMode = 'Color' | 'Black and white';
-export type ExportFormat = 'png' | 'jpeg' | 'webp' | 'bmp';
+export type ExportFormat = 'psd' | 'png' | 'jpeg' | 'webp' | 'bmp';
 export type ResizeFitMode = 'fit' | 'stretch' | 'fill';
 
 export interface Point {
@@ -38,17 +113,23 @@ export interface Rect {
 
 export interface ActiveSelection {
   id: number;
+  layerId: string;
   /** Current top-left position on canvas in pixels */
   x: number;
   y: number;
-  /** Bounding width and height of the extracted selection buffer */
+  /** Original bounding width and height of the extracted selection buffer */
   width: number;
   height: number;
-  /** Original pixel data extracted from canvas (before rotation) */
+  /** Current target width/height when interactively resized */
+  displayWidth: number;
+  displayHeight: number;
+  /** Original pixel data extracted from layer (before rotation/scale) */
   imageData: ImageData;
   /** Optional alpha mask (1 = inside selection, 0 = outside) matching width*height */
   mask?: Uint8Array;
-  /** Current rotation angle in degrees for Free hand Rotation */
+  /** Precomputed SVG path string for true contour marching ants */
+  contourPath?: string;
+  /** Current rotation angle in degrees */
   rotationDeg: number;
   /** Whether transparent selection (omit Color 2 background pixels) is active */
   transparent: boolean;
@@ -62,11 +143,32 @@ export interface ResolutionPreviewState {
   aspectRatioLabel: string;
 }
 
+export interface LayerSnapshot {
+  id: string;
+  name: string;
+  kind: LayerKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotationDeg: number;
+  opacity: number;
+  blendMode: BlendMode;
+  visible: boolean;
+  locked: boolean;
+  checked: boolean;
+  imageData: ImageData;
+  textMeta?: TextMeta;
+  shapeMeta?: ShapeMeta;
+}
+
 export interface HistorySnapshot {
   width: number;
   height: number;
-  imageData: ImageData;
   colorMode: ColorMode;
+  transparentCanvas: boolean;
+  activeLayerId: string;
+  layers: LayerSnapshot[];
 }
 
 export interface RecentPicture {
@@ -79,6 +181,7 @@ export interface RecentPicture {
 export type ActiveModal =
   | null
   | 'canvasProperties'
+  | 'canvasPropertiesNew'
   | 'resolutionCalculator'
   | 'resize'
   | 'selectByResolution'
@@ -107,6 +210,8 @@ export interface DesktopBridge {
     canceled: boolean;
     filePath?: string;
     fileName?: string;
+    isPsd?: boolean;
+    base64Data?: string;
     dataUrl?: string;
     recent?: RecentPicture[];
   }>;
@@ -114,13 +219,16 @@ export interface DesktopBridge {
     found: boolean;
     filePath?: string;
     fileName?: string;
+    isPsd?: boolean;
+    base64Data?: string;
     dataUrl?: string;
     recent?: RecentPicture[];
   }>;
   saveImage: (payload: {
     filePath?: string;
     suggestedName: string;
-    dataUrl: string;
+    dataUrl?: string;
+    base64Data?: string;
     format: ExportFormat;
   }) => Promise<{
     canceled: boolean;
@@ -130,7 +238,8 @@ export interface DesktopBridge {
   }>;
   exportImage: (payload: {
     suggestedName: string;
-    dataUrl: string;
+    dataUrl?: string;
+    base64Data?: string;
     format: ExportFormat;
   }) => Promise<{
     canceled: boolean;

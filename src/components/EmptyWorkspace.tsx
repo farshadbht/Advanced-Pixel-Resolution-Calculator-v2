@@ -29,8 +29,8 @@ export function EmptyWorkspace({
               No Canvas Open
             </h2>
             <p className="text-[13px] text-[#4B5563] dark:text-slate-400 leading-relaxed">
-              Create a blank canvas, open an existing picture, or compute
-              divisible pixel dimensions with the Resolution Calculator.
+              Create a new transparent canvas, open a .psd project or image,
+              drag and drop an image file here, or compute divisible dimensions.
             </p>
           </div>
 
@@ -44,7 +44,7 @@ export function EmptyWorkspace({
               <div>
                 <div className="text-[13px] font-semibold">New Canvas</div>
                 <div className="text-[11px] text-[#666] dark:text-slate-400">
-                  Start blank at 355 × 600 px
+                  600 × 800 px · Transparent
                 </div>
               </div>
             </button>
@@ -56,9 +56,9 @@ export function EmptyWorkspace({
             >
               <FolderOpen className="w-5 h-5 text-[#D97706] dark:text-amber-400 shrink-0" />
               <div>
-                <div className="text-[13px] font-semibold">Open Picture</div>
+                <div className="text-[13px] font-semibold">Open Project / Image</div>
                 <div className="text-[11px] text-[#666] dark:text-slate-400">
-                  PNG, JPEG, WEBP, or BMP
+                  PSD, PNG, JPEG, WEBP, BMP
                 </div>
               </div>
             </button>

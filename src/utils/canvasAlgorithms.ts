@@ -1,7 +1,8 @@
 import { ColorMode, Point, ResizeFitMode } from '../types/editor';
+import { getBwPatternCanvas, resolveBaseHexColor } from '../constants/palette';
 
 export function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  const clean = hex.replace('#', '');
+  const clean = resolveBaseHexColor(hex).replace('#', '');
   const full =
     clean.length === 3
       ? clean
@@ -53,6 +54,11 @@ export function floodFillImageData(
   const y0 = Math.floor(startY);
   if (x0 < 0 || y0 < 0 || x0 >= width || y0 >= height) return false;
 
+  const isPattern = fillHex.startsWith('pattern:');
+  const patternData = isPattern
+    ? getBwPatternCanvas(fillHex).getContext('2d')!.getImageData(0, 0, 8, 8).data
+    : null;
+
   const { r: fr, g: fg, b: fb } = hexToRgb(fillHex);
   const fa = 255;
 
@@ -62,7 +68,7 @@ export function floodFillImageData(
   const sb = data[startIdx + 2];
   const sa = data[startIdx + 3];
 
-  if (sr === fr && sg === fg && sb === fb && sa === fa) return false;
+  if (!isPattern && sr === fr && sg === fg && sb === fb && sa === fa) return false;
 
   const visited = new Uint8Array(width * height);
   const stack = new Int32Array(width * height);
@@ -76,10 +82,18 @@ export function floodFillImageData(
     const py = (pos - px) / width;
     const idx = pos * 4;
 
-    data[idx] = fr;
-    data[idx + 1] = fg;
-    data[idx + 2] = fb;
-    data[idx + 3] = fa;
+    if (patternData) {
+      const pidx = ((py & 7) * 8 + (px & 7)) * 4;
+      data[idx] = patternData[pidx];
+      data[idx + 1] = patternData[pidx + 1];
+      data[idx + 2] = patternData[pidx + 2];
+      data[idx + 3] = 255;
+    } else {
+      data[idx] = fr;
+      data[idx + 1] = fg;
+      data[idx + 2] = fb;
+      data[idx + 3] = fa;
+    }
 
     if (px > 0) {
       const left = pos - 1;
@@ -267,14 +281,16 @@ export function resizeCanvasContent(
   targetW: number,
   targetH: number,
   mode: ResizeFitMode,
-  bgColor: string
+  bgColor: string | null
 ): HTMLCanvasElement {
   const out = document.createElement('canvas');
   out.width = targetW;
   out.height = targetH;
   const ctx = out.getContext('2d')!;
-  ctx.fillStyle = bgColor;
-  ctx.fillRect(0, 0, targetW, targetH);
+  if (bgColor) {
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, targetW, targetH);
+  }
 
   const srcW = sourceCanvas.width;
   const srcH = sourceCanvas.height;
@@ -296,6 +312,42 @@ export function resizeCanvasContent(
 
   ctx.drawImage(sourceCanvas, dx, dy, drawW, drawH);
   return out;
+}
+
+export function resampleSelectionData(
+  imageData: ImageData,
+  targetW: number,
+  targetH: number,
+  mask?: Uint8Array
+): { imageData: ImageData; mask?: Uint8Array } {
+  const safeW = Math.max(1, Math.round(targetW));
+  const safeH = Math.max(1, Math.round(targetH));
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = imageData.width;
+  srcCanvas.height = imageData.height;
+  srcCanvas.getContext('2d')!.putImageData(imageData, 0, 0);
+
+  const dstCanvas = document.createElement('canvas');
+  dstCanvas.width = safeW;
+  dstCanvas.height = safeH;
+  const dctx = dstCanvas.getContext('2d')!;
+  dctx.drawImage(srcCanvas, 0, 0, safeW, safeH);
+  const resizedImg = dctx.getImageData(0, 0, safeW, safeH);
+
+  let resizedMask: Uint8Array | undefined;
+  if (mask) {
+    resizedMask = new Uint8Array(safeW * safeH);
+    for (let y = 0; y < safeH; y++) {
+      const sy = Math.min(imageData.height - 1, Math.floor((y * imageData.height) / safeH));
+      for (let x = 0; x < safeW; x++) {
+        const sx = Math.min(imageData.width - 1, Math.floor((x * imageData.width) / safeW));
+        resizedMask[y * safeW + x] = mask[sy * imageData.width + sx];
+      }
+    }
+  }
+
+  return { imageData: resizedImg, mask: resizedMask };
 }
 
 /**

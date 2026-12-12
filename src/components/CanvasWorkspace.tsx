@@ -1,25 +1,40 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActiveSelection,
   ActiveTool,
+  BrushType,
+  EditorLayer,
   Point,
   Rect,
   ResolutionPreviewState,
+  TextMeta,
+  TextureStyle,
 } from '../types/editor';
+import { resolveBaseHexColor } from '../constants/palette';
 import {
   floodFillImageData,
+  hexToRgb,
   magicWandMask,
   polygonPointsToMask,
 } from '../utils/canvasAlgorithms';
+import { renderBrushStrokeSegment } from '../utils/brushEngine';
+import { renderShapeToCanvas } from '../utils/shapesCatalog';
+import { compositeLayersToCanvas, traceMaskContourSvgPath } from '../utils/contourAndPsd';
 
 interface CanvasWorkspaceProps {
-  baseCanvasRef: React.RefObject<HTMLCanvasElement | null>;
+  layers: EditorLayer[];
+  activeLayerId: string;
   canvasWidth: number;
   canvasHeight: number;
+  transparentCanvas: boolean;
   revision: number;
   zoom: number;
   showGridlines: boolean;
   activeTool: ActiveTool;
+  activeBrush: BrushType;
+  activeShapeId: string;
+  outlineStyle: TextureStyle;
+  fillStyle: TextureStyle;
   penSize: number;
   tolerance: number;
   color1: string;
@@ -27,28 +42,77 @@ interface CanvasWorkspaceProps {
   activeColorSlot: 1 | 2;
   transparentSelection: boolean;
   activeSelection: ActiveSelection | null;
+  pendingLayerTransformIds: string[];
   freeHandRotateActive: boolean;
   resolutionPreview: ResolutionPreviewState | null;
+  textStyle: Omit<TextMeta, 'content' | 'color1' | 'color2'>;
   onCursorMove: (pos: Point | null) => void;
   onScrollChange: (scrollLeft: number, scrollTop: number) => void;
-  onCanvasMutated: (pushHistory: boolean) => void;
+  onLayerMutated: (pushHistory: boolean) => void;
+  onEnsureDrawableLayer: () => EditorLayer | null;
+  onUnlockActiveLayer: () => void;
   onSetSelection: (sel: ActiveSelection | null) => void;
   onCommitSelection: () => void;
+  onCancelSelection: () => void;
+  onCreateShapeLayer: (rect: Rect) => void;
+  onUpdateTransformLayers: (
+    updater: (layer: EditorLayer) => EditorLayer,
+    targetIds: string[]
+  ) => void;
+  onCommitLayerTransform: () => void;
+  onCancelLayerTransform: () => void;
+  onCommitTextLayer: (
+    x: number,
+    y: number,
+    content: string,
+    editingLayerId?: string
+  ) => void;
+  onStartEditTextLayer: (layer: EditorLayer) => void;
   onUpdateResolutionPreview: (next: ResolutionPreviewState | null) => void;
   onCommitResolutionPreview: () => void;
   onPickColor: (hex: string, slot: 1 | 2) => void;
   onZoomStep: (delta: number) => void;
   onExitFreeHandRotate: () => void;
+  onDropFiles: (files: FileList) => void;
+}
+
+type HandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+const ROTATE_CURSOR = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23111827' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M21 12a9 9 0 1 1-2.64-6.36'/><polyline points='21 3 21 9 15 9'/></svg>") 12 12, grab`;
+
+const HANDLE_CURSORS: Record<HandleDir, string> = {
+  nw: 'nwse-resize',
+  se: 'nwse-resize',
+  ne: 'nesw-resize',
+  sw: 'nesw-resize',
+  n: 'ns-resize',
+  s: 'ns-resize',
+  e: 'ew-resize',
+  w: 'ew-resize',
+};
+
+function snapRotationDeg(rawDeg: number, fineMode: boolean): number {
+  let deg = rawDeg;
+  while (deg > 180) deg -= 360;
+  while (deg <= -180) deg += 360;
+  if (fineMode) return Math.round(deg);
+  return Math.round(deg / 15) * 15;
 }
 
 export function CanvasWorkspace({
-  baseCanvasRef,
+  layers,
+  activeLayerId,
   canvasWidth,
   canvasHeight,
+  transparentCanvas,
   revision,
   zoom,
   showGridlines,
   activeTool,
+  activeBrush,
+  activeShapeId,
+  outlineStyle,
+  fillStyle,
   penSize,
   tolerance,
   color1,
@@ -56,70 +120,169 @@ export function CanvasWorkspace({
   activeColorSlot,
   transparentSelection,
   activeSelection,
+  pendingLayerTransformIds,
   freeHandRotateActive,
   resolutionPreview,
+  textStyle,
   onCursorMove,
   onScrollChange,
-  onCanvasMutated,
+  onLayerMutated,
+  onEnsureDrawableLayer,
+  onUnlockActiveLayer,
   onSetSelection,
   onCommitSelection,
+  onCancelSelection,
+  onCreateShapeLayer,
+  onUpdateTransformLayers,
+  onCommitLayerTransform,
+  onCancelLayerTransform,
+  onCommitTextLayer,
+  onStartEditTextLayer,
   onUpdateResolutionPreview,
   onCommitResolutionPreview,
   onPickColor,
   onZoomStep,
   onExitFreeHandRotate,
+  onDropFiles,
 }: CanvasWorkspaceProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
   const selectionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const shapePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Drawing / dragging interaction state
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [lockedNotice, setLockedNotice] = useState<string | null>(null);
+
+  // Drawing / stroke state
   const [isDrawing, setIsDrawing] = useState(false);
+  const activeDrawLayerRef = useRef<EditorLayer | null>(null);
   const lastPtRef = useRef<Point | null>(null);
   const drawColorRef = useRef<string>(color1);
+  const isErasingRef = useRef<boolean>(false);
 
-  // Rectangular / Freeform / Polygon selection drafting
+  // Drafting selection or shape bounding box
   const [draftRect, setDraftRect] = useState<Rect | null>(null);
   const draftStartRef = useRef<Point | null>(null);
+  const [draftShapeRect, setDraftShapeRect] = useState<Rect | null>(null);
+  const shapeStartRef = useRef<Point | null>(null);
   const [lassoPoints, setLassoPoints] = useState<Point[]>([]);
   const [polygonPoints, setPolygonPoints] = useState<Point[]>([]);
 
-  // Moving active selection or resolution preview
-  const dragSelectionRef = useRef<{
+  // Transform / Move / Resize / Rotate interaction refs
+  const dragMoveRef = useRef<{
+    kind: 'selection' | 'layers' | 'preview';
     startPt: Point;
     origX: number;
     origY: number;
-  } | null>(null);
-  const dragPreviewRef = useRef<{
-    startPt: Point;
-    origX: number;
-    origY: number;
+    origLayers?: { id: string; x: number; y: number }[];
   } | null>(null);
 
-  // Freehand rotation handle drag
-  const rotatingRef = useRef<{ centerX: number; centerY: number } | null>(null);
+  const resizeHandleRef = useRef<{
+    kind: 'selection' | 'layers';
+    dir: HandleDir;
+    startClientX: number;
+    startClientY: number;
+    origBox: Rect;
+    rotationDeg: number;
+    origLayers?: { id: string; x: number; y: number; width: number; height: number }[];
+  } | null>(null);
+
+  const rotatingRef = useRef<{
+    kind: 'selection' | 'layers';
+    centerX: number;
+    centerY: number;
+    startPointerAngle: number;
+    origRotation: number;
+    origLayers?: { id: string; rotationDeg: number; cx: number; cy: number; x: number; y: number; width: number; height: number }[];
+  } | null>(null);
+
+  const [liveAngleReadout, setLiveAngleReadout] = useState<{
+    deg: number;
+    fine: boolean;
+  } | null>(null);
 
   // Inline Text tool overlay
   const [textInputState, setTextInputState] = useState<{
     x: number;
     y: number;
     value: string;
+    editingLayerId?: string;
   } | null>(null);
 
-  // Helper: convert mouse event to exact canvas pixel coords
-  const eventToCanvasPoint = (e: React.MouseEvent): Point => {
+  const activeLayer = useMemo(
+    () => layers.find((l) => l.id === activeLayerId) || layers[layers.length - 1],
+    [layers, activeLayerId]
+  );
+
+  // Compute aggregate bounding box for pendingLayerTransformIds
+  const layerTransformBox = useMemo(() => {
+    if (activeSelection || pendingLayerTransformIds.length === 0) return null;
+    const targets = layers.filter(
+      (l) => pendingLayerTransformIds.includes(l.id) && !l.locked
+    );
+    if (targets.length === 0) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const t of targets) {
+      minX = Math.min(minX, t.x);
+      minY = Math.min(minY, t.y);
+      maxX = Math.max(maxX, t.x + t.width);
+      maxY = Math.max(maxY, t.y + t.height);
+    }
+    return {
+      x: minX,
+      y: minY,
+      width: Math.max(1, maxX - minX),
+      height: Math.max(1, maxY - minY),
+      rotationDeg: targets.length === 1 ? targets[0].rotationDeg : 0,
+      targets,
+    };
+  }, [activeSelection, pendingLayerTransformIds, layers]);
+
+  const activeTransformBox = activeSelection
+    ? {
+        kind: 'selection' as const,
+        x: activeSelection.x,
+        y: activeSelection.y,
+        width: activeSelection.displayWidth,
+        height: activeSelection.displayHeight,
+        rotationDeg: activeSelection.rotationDeg,
+      }
+    : layerTransformBox
+    ? {
+        kind: 'layers' as const,
+        x: layerTransformBox.x,
+        y: layerTransformBox.y,
+        width: layerTransformBox.width,
+        height: layerTransformBox.height,
+        rotationDeg: layerTransformBox.rotationDeg,
+      }
+    : null;
+
+  // Auto-hide locked notice
+  useEffect(() => {
+    if (!lockedNotice) return;
+    const t = window.setTimeout(() => setLockedNotice(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [lockedNotice]);
+
+  // Helper: convert mouse event to canvas pixel coords
+  const eventToCanvasPoint = (e: React.MouseEvent | MouseEvent, clamp = true): Point => {
     const el = displayCanvasRef.current;
     if (!el) return { x: 0, y: 0 };
     const rect = el.getBoundingClientRect();
-    const x = Math.floor((e.clientX - rect.left) / zoom);
-    const y = Math.floor((e.clientY - rect.top) / zoom);
+    const rawX = Math.floor((e.clientX - rect.left) / zoom);
+    const rawY = Math.floor((e.clientY - rect.top) / zoom);
+    if (!clamp) return { x: rawX, y: rawY };
     return {
-      x: Math.max(0, Math.min(canvasWidth - 1, x)),
-      y: Math.max(0, Math.min(canvasHeight - 1, y)),
+      x: Math.max(0, Math.min(canvasWidth - 1, rawX)),
+      y: Math.max(0, Math.min(canvasHeight - 1, rawY)),
     };
   };
 
-  // Sync offscreen selection canvas when activeSelection changes
+  // Sync offscreen selection canvas
   useEffect(() => {
     if (!activeSelection) {
       selectionCanvasRef.current = null;
@@ -142,11 +305,10 @@ export function CanvasWorkspace({
       }
     }
     if (transparentSelection || activeSelection.transparent) {
-      const r2 = parseInt(color2.slice(1, 3), 16);
-      const g2 = parseInt(color2.slice(3, 5), 16);
-      const b2 = parseInt(color2.slice(5, 7), 16);
+      const { r: r2, g: g2, b: b2 } = hexToRgb(color2);
       for (let i = 0; i < imgCopy.data.length; i += 4) {
         if (
+          imgCopy.data[i + 3] > 0 &&
           Math.abs(imgCopy.data[i] - r2) <= 10 &&
           Math.abs(imgCopy.data[i + 1] - g2) <= 10 &&
           Math.abs(imgCopy.data[i + 2] - b2) <= 10
@@ -159,142 +321,286 @@ export function CanvasWorkspace({
     selectionCanvasRef.current = off;
   }, [activeSelection, transparentSelection, color2]);
 
-  // Composite base canvas + active floating selection onto visible display canvas
+  // Composite all visible layers + active floating selection + drafting shape onto display canvas
   useEffect(() => {
     const disp = displayCanvasRef.current;
-    const base = baseCanvasRef.current;
-    if (!disp || !base) return;
+    if (!disp) return;
     disp.width = canvasWidth;
     disp.height = canvasHeight;
     const ctx = disp.getContext('2d')!;
     ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-    ctx.drawImage(base, 0, 0);
+
+    const comp = compositeLayersToCanvas(canvasWidth, canvasHeight, layers);
+    ctx.drawImage(comp, 0, 0);
 
     if (activeSelection && selectionCanvasRef.current) {
       const sel = activeSelection;
       ctx.save();
-      const cx = sel.x + sel.width / 2;
-      const cy = sel.y + sel.height / 2;
+      const cx = sel.x + sel.displayWidth / 2;
+      const cy = sel.y + sel.displayHeight / 2;
       ctx.translate(cx, cy);
       ctx.rotate((sel.rotationDeg * Math.PI) / 180);
       ctx.drawImage(
         selectionCanvasRef.current,
-        -sel.width / 2,
-        -sel.height / 2
+        -sel.displayWidth / 2,
+        -sel.displayHeight / 2,
+        sel.displayWidth,
+        sel.displayHeight
       );
       ctx.restore();
     }
+
+    if (draftShapeRect && draftShapeRect.width > 1 && draftShapeRect.height > 1) {
+      const shapeCanvas = renderShapeToCanvas(
+        activeShapeId,
+        draftShapeRect.width,
+        draftShapeRect.height,
+        outlineStyle,
+        fillStyle,
+        penSize,
+        color1,
+        color2
+      );
+      shapePreviewCanvasRef.current = shapeCanvas;
+      ctx.drawImage(shapeCanvas, draftShapeRect.x, draftShapeRect.y);
+    }
   }, [
-    baseCanvasRef,
+    layers,
     canvasWidth,
     canvasHeight,
     revision,
     activeSelection,
     transparentSelection,
+    draftShapeRect,
+    activeShapeId,
+    outlineStyle,
+    fillStyle,
+    penSize,
+    color1,
     color2,
   ]);
 
-  // Reset polygon points when tool changes away from polygon
   useEffect(() => {
-    if (activeTool !== 'polygon') {
-      setPolygonPoints([]);
-    }
+    if (activeTool !== 'polygon') setPolygonPoints([]);
   }, [activeTool]);
 
   const extractRectSelection = (rect: Rect, mask?: Uint8Array) => {
-    const base = baseCanvasRef.current;
-    if (!base || rect.width < 1 || rect.height < 1) return;
-    const ctx = base.getContext('2d')!;
-    const imageData = ctx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    if (!activeLayer) return;
+    if (activeLayer.locked) {
+      setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
+      return;
+    }
+    if (rect.width < 1 || rect.height < 1) return;
 
-    // Clear extracted area on base canvas using Color 2
-    if (!mask) {
-      ctx.fillStyle = color2;
-      ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
-    } else {
-      const baseRegion = ctx.getImageData(
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height
-      );
-      const r2 = parseInt(color2.slice(1, 3), 16);
-      const g2 = parseInt(color2.slice(3, 5), 16);
-      const b2 = parseInt(color2.slice(5, 7), 16);
-      for (let i = 0; i < mask.length; i++) {
-        if (mask[i] === 1) {
-          baseRegion.data[i * 4] = r2;
-          baseRegion.data[i * 4 + 1] = g2;
-          baseRegion.data[i * 4 + 2] = b2;
-          baseRegion.data[i * 4 + 3] = 255;
+    const lctx = activeLayer.canvas.getContext('2d')!;
+    // Convert canvas coords into layer-local coords
+    const lx = Math.max(0, Math.round(rect.x - activeLayer.x));
+    const ly = Math.max(0, Math.round(rect.y - activeLayer.y));
+    const maxW = Math.min(rect.width, activeLayer.canvas.width - lx);
+    const maxH = Math.min(rect.height, activeLayer.canvas.height - ly);
+    if (maxW < 1 || maxH < 1) return;
+
+    const imageData = lctx.getImageData(lx, ly, maxW, maxH);
+    const shouldClearTransparent =
+      transparentCanvas || activeLayer.kind !== 'canvas';
+
+    let clippedMask = mask;
+    if (mask && (maxW !== rect.width || maxH !== rect.height)) {
+      clippedMask = new Uint8Array(maxW * maxH);
+      for (let y = 0; y < maxH; y++) {
+        for (let x = 0; x < maxW; x++) {
+          clippedMask[y * maxW + x] = mask[y * rect.width + x];
         }
       }
-      ctx.putImageData(baseRegion, rect.x, rect.y);
     }
+
+    if (!clippedMask) {
+      if (shouldClearTransparent) {
+        lctx.clearRect(lx, ly, maxW, maxH);
+      } else {
+        lctx.fillStyle = resolveBaseHexColor(color2);
+        lctx.fillRect(lx, ly, maxW, maxH);
+      }
+    } else {
+      const baseRegion = lctx.getImageData(lx, ly, maxW, maxH);
+      const { r: r2, g: g2, b: b2 } = hexToRgb(color2);
+      for (let i = 0; i < clippedMask.length; i++) {
+        if (clippedMask[i] === 1) {
+          if (shouldClearTransparent) {
+            baseRegion.data[i * 4] = 0;
+            baseRegion.data[i * 4 + 1] = 0;
+            baseRegion.data[i * 4 + 2] = 0;
+            baseRegion.data[i * 4 + 3] = 0;
+          } else {
+            baseRegion.data[i * 4] = r2;
+            baseRegion.data[i * 4 + 1] = g2;
+            baseRegion.data[i * 4 + 2] = b2;
+            baseRegion.data[i * 4 + 3] = 255;
+          }
+        }
+      }
+      lctx.putImageData(baseRegion, lx, ly);
+    }
+
+    const contourPath = clippedMask
+      ? traceMaskContourSvgPath(clippedMask, maxW, maxH, 1)
+      : undefined;
 
     onSetSelection({
       id: Date.now(),
-      x: rect.x,
-      y: rect.y,
-      width: rect.width,
-      height: rect.height,
+      layerId: activeLayer.id,
+      x: activeLayer.x + lx,
+      y: activeLayer.y + ly,
+      width: maxW,
+      height: maxH,
+      displayWidth: maxW,
+      displayHeight: maxH,
       imageData,
-      mask,
+      mask: clippedMask,
+      contourPath,
       rotationDeg: 0,
       transparent: transparentSelection,
     });
-    onCanvasMutated(true);
+    onLayerMutated(true);
   };
 
-  const commitTextToCanvas = () => {
+  const commitTextOverlay = () => {
     if (!textInputState) return;
-    const trimmed = textInputState.value;
+    const state = textInputState;
     setTextInputState(null);
-    if (!trimmed.trim()) return;
-    const base = baseCanvasRef.current;
-    if (!base) return;
-    const ctx = base.getContext('2d')!;
-    const fontSize = Math.max(14, penSize * 2);
-    ctx.save();
-    ctx.fillStyle = color1;
-    ctx.font = `600 ${fontSize}px "Plus Jakarta Sans", "Segoe UI", sans-serif`;
-    ctx.textBaseline = 'top';
-    const lines = trimmed.split('\n');
-    lines.forEach((line, idx) => {
-      ctx.fillText(
-        line,
-        textInputState.x,
-        textInputState.y + idx * fontSize * 1.25
-      );
+    if (!state.value.trim()) return;
+    onCommitTextLayer(state.x, state.y, state.value, state.editingLayerId);
+  };
+
+  const strokeOnLayer = (
+    layer: EditorLayer,
+    from: Point,
+    to: Point,
+    color: string,
+    size: number,
+    erase: boolean
+  ) => {
+    const ctx = layer.canvas.getContext('2d')!;
+    const lf = { x: from.x - layer.x, y: from.y - layer.y };
+    const lt = { x: to.x - layer.x, y: to.y - layer.y };
+    const shouldEraseAlpha = erase && (transparentCanvas || layer.kind !== 'canvas');
+
+    if (shouldEraseAlpha) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.strokeStyle = 'rgba(0,0,0,1)';
+      ctx.lineWidth = Math.max(2, size);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(lf.x + 0.5, lf.y + 0.5);
+      ctx.lineTo(lt.x + 0.5, lt.y + 0.5);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      const brush: BrushType =
+        activeTool === 'brush' && !erase ? activeBrush : 'standard';
+      renderBrushStrokeSegment(ctx, lf, lt, color, size, brush);
+    }
+    onLayerMutated(false);
+  };
+
+  // Start outside-corner rotation helper
+  const startRotationInteraction = (
+    e: React.MouseEvent,
+    kind: 'selection' | 'layers'
+  ) => {
+    e.stopPropagation();
+    if (!activeTransformBox) return;
+    const rawPt = eventToCanvasPoint(e, false);
+    const centerX = activeTransformBox.x + activeTransformBox.width / 2;
+    const centerY = activeTransformBox.y + activeTransformBox.height / 2;
+    const startPointerAngle =
+      (Math.atan2(rawPt.y - centerY, rawPt.x - centerX) * 180) / Math.PI;
+
+    rotatingRef.current = {
+      kind,
+      centerX,
+      centerY,
+      startPointerAngle,
+      origRotation: activeTransformBox.rotationDeg,
+      origLayers:
+        kind === 'layers' && layerTransformBox
+          ? layerTransformBox.targets.map((l) => ({
+              id: l.id,
+              rotationDeg: l.rotationDeg,
+              cx: l.x + l.width / 2,
+              cy: l.y + l.height / 2,
+              x: l.x,
+              y: l.y,
+              width: l.width,
+              height: l.height,
+            }))
+          : undefined,
+    };
+    setLiveAngleReadout({
+      deg: Math.round(activeTransformBox.rotationDeg),
+      fine: e.shiftKey,
     });
-    ctx.restore();
-    onCanvasMutated(true);
   };
 
-  const drawBrushLine = (from: Point, to: Point, color: string, size: number) => {
-    const base = baseCanvasRef.current;
-    if (!base) return;
-    const ctx = base.getContext('2d')!;
-    ctx.save();
-    ctx.strokeStyle = color;
-    ctx.fillStyle = color;
-    ctx.lineWidth = size;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    ctx.moveTo(from.x + 0.5, from.y + 0.5);
-    ctx.lineTo(to.x + 0.5, to.y + 0.5);
-    ctx.stroke();
-    ctx.restore();
-    onCanvasMutated(false);
+  // Start resize handle interaction
+  const startResizeInteraction = (
+    e: React.MouseEvent,
+    dir: HandleDir,
+    kind: 'selection' | 'layers'
+  ) => {
+    e.stopPropagation();
+    if (!activeTransformBox) return;
+    resizeHandleRef.current = {
+      kind,
+      dir,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origBox: {
+        x: activeTransformBox.x,
+        y: activeTransformBox.y,
+        width: activeTransformBox.width,
+        height: activeTransformBox.height,
+      },
+      rotationDeg: activeTransformBox.rotationDeg,
+      origLayers:
+        kind === 'layers' && layerTransformBox
+          ? layerTransformBox.targets.map((l) => ({
+              id: l.id,
+              x: l.x,
+              y: l.y,
+              width: l.width,
+              height: l.height,
+            }))
+          : undefined,
+    };
   };
 
-  // Handle mouse down on canvas surface
+  const handleDoubleClick = (e: React.MouseEvent) => {
+    const pt = eventToCanvasPoint(e);
+    // Double-clicking an existing Text layer re-opens live editing
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const l = layers[i];
+      if (!l.visible || l.locked || l.kind !== 'text' || !l.textMeta) continue;
+      if (pt.x >= l.x && pt.x <= l.x + l.width && pt.y >= l.y && pt.y <= l.y + l.height) {
+        onStartEditTextLayer(l);
+        setTextInputState({
+          x: l.x,
+          y: l.y,
+          value: l.textMeta.content,
+          editingLayerId: l.id,
+        });
+        return;
+      }
+    }
+  };
+
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0 && e.button !== 2) return;
     const pt = eventToCanvasPoint(e);
 
-    // 1. Temporary Preview Mode (Select by resolution) takes top priority
+    // 1. Select by Resolution Temporary Preview Mode
     if (resolutionPreview) {
       if (
         pt.x >= resolutionPreview.x &&
@@ -302,13 +608,13 @@ export function CanvasWorkspace({
         pt.y >= resolutionPreview.y &&
         pt.y <= resolutionPreview.y + resolutionPreview.height
       ) {
-        dragPreviewRef.current = {
+        dragMoveRef.current = {
+          kind: 'preview',
           startPt: pt,
           origX: resolutionPreview.x,
           origY: resolutionPreview.y,
         };
       } else {
-        // Center preview around clicked spot while staying inside canvas bounds
         const nx = Math.max(
           0,
           Math.min(
@@ -323,80 +629,109 @@ export function CanvasWorkspace({
             Math.round(pt.y - resolutionPreview.height / 2)
           )
         );
-        onUpdateResolutionPreview({
-          ...resolutionPreview,
-          x: nx,
-          y: ny,
-        });
-        dragPreviewRef.current = {
-          startPt: pt,
-          origX: nx,
-          origY: ny,
-        };
+        onUpdateResolutionPreview({ ...resolutionPreview, x: nx, y: ny });
+        dragMoveRef.current = { kind: 'preview', startPt: pt, origX: nx, origY: ny };
       }
       return;
     }
 
-    // 2. If active selection exists and user clicks inside it -> drag to move
+    // 2. Active Selection Drag Move
     if (activeSelection) {
       if (
         pt.x >= activeSelection.x &&
-        pt.x <= activeSelection.x + activeSelection.width &&
+        pt.x <= activeSelection.x + activeSelection.displayWidth &&
         pt.y >= activeSelection.y &&
-        pt.y <= activeSelection.y + activeSelection.height
+        pt.y <= activeSelection.y + activeSelection.displayHeight
       ) {
-        dragSelectionRef.current = {
+        dragMoveRef.current = {
+          kind: 'selection',
           startPt: pt,
           origX: activeSelection.x,
           origY: activeSelection.y,
         };
         return;
       } else {
-        // Clicking outside active selection commits it first
         onCommitSelection();
       }
     }
 
-    // 3. Tool interactions
-    if (activeTool === 'pencil' || activeTool === 'eraser') {
-      const strokeColor =
-        activeTool === 'eraser'
-          ? color2
-          : e.button === 2
-          ? color2
-          : color1;
+    // 3. Pending Layer Transform Drag Move
+    if (layerTransformBox) {
+      if (
+        pt.x >= layerTransformBox.x &&
+        pt.x <= layerTransformBox.x + layerTransformBox.width &&
+        pt.y >= layerTransformBox.y &&
+        pt.y <= layerTransformBox.y + layerTransformBox.height
+      ) {
+        dragMoveRef.current = {
+          kind: 'layers',
+          startPt: pt,
+          origX: layerTransformBox.x,
+          origY: layerTransformBox.y,
+          origLayers: layerTransformBox.targets.map((l) => ({
+            id: l.id,
+            x: l.x,
+            y: l.y,
+          })),
+        };
+        return;
+      } else {
+        onCommitLayerTransform();
+      }
+    }
+
+    // 4. Drawing Tools
+    if (activeTool === 'pencil' || activeTool === 'brush' || activeTool === 'eraser') {
+      const targetLayer = onEnsureDrawableLayer();
+      if (!targetLayer) {
+        setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
+        return;
+      }
+      const erase = activeTool === 'eraser';
+      const strokeColor = erase ? color2 : e.button === 2 ? color2 : color1;
+      activeDrawLayerRef.current = targetLayer;
       drawColorRef.current = strokeColor;
+      isErasingRef.current = erase;
       lastPtRef.current = pt;
       setIsDrawing(true);
-      drawBrushLine(pt, pt, strokeColor, penSize);
+      strokeOnLayer(targetLayer, pt, pt, strokeColor, penSize, erase);
       return;
     }
 
     if (activeTool === 'fill') {
-      const base = baseCanvasRef.current;
-      if (!base) return;
-      const ctx = base.getContext('2d')!;
-      const imgData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-      const fillCol = e.button === 2 ? color2 : color1;
-      const changed = floodFillImageData(
-        imgData,
-        pt.x,
-        pt.y,
-        fillCol,
-        tolerance
-      );
-      if (changed) {
-        ctx.putImageData(imgData, 0, 0);
-        onCanvasMutated(true);
+      const targetLayer = onEnsureDrawableLayer();
+      if (!targetLayer) {
+        setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
+        return;
+      }
+      const lctx = targetLayer.canvas.getContext('2d')!;
+      const lx = Math.round(pt.x - targetLayer.x);
+      const ly = Math.round(pt.y - targetLayer.y);
+      if (
+        lx >= 0 &&
+        ly >= 0 &&
+        lx < targetLayer.canvas.width &&
+        ly < targetLayer.canvas.height
+      ) {
+        const imgData = lctx.getImageData(
+          0,
+          0,
+          targetLayer.canvas.width,
+          targetLayer.canvas.height
+        );
+        const fillCol = e.button === 2 ? color2 : color1;
+        if (floodFillImageData(imgData, lx, ly, fillCol, tolerance)) {
+          lctx.putImageData(imgData, 0, 0);
+          onLayerMutated(true);
+        }
       }
       return;
     }
 
     if (activeTool === 'eyedropper') {
-      const base = baseCanvasRef.current;
-      if (!base) return;
-      const ctx = base.getContext('2d')!;
-      const pixel = ctx.getImageData(pt.x, pt.y, 1, 1).data;
+      const disp = displayCanvasRef.current;
+      if (!disp) return;
+      const pixel = disp.getContext('2d')!.getImageData(pt.x, pt.y, 1, 1).data;
       const hex = `#${[pixel[0], pixel[1], pixel[2]]
         .map((n) => n.toString(16).padStart(2, '0'))
         .join('')}`;
@@ -411,13 +746,20 @@ export function CanvasWorkspace({
 
     if (activeTool === 'text') {
       if (textInputState) {
-        commitTextToCanvas();
+        commitTextOverlay();
       } else {
         setTextInputState({ x: pt.x, y: pt.y, value: '' });
       }
       return;
     }
 
+    if (activeTool === 'shape') {
+      shapeStartRef.current = pt;
+      setDraftShapeRect({ x: pt.x, y: pt.y, width: 1, height: 1 });
+      return;
+    }
+
+    // 5. Selection Tools
     if (activeTool === 'rect') {
       draftStartRef.current = pt;
       setDraftRect({ x: pt.x, y: pt.y, width: 1, height: 1 });
@@ -430,16 +772,11 @@ export function CanvasWorkspace({
     }
 
     if (activeTool === 'polygon') {
-      // Double-click or clicking close to first vertex closes polygon
       if (polygonPoints.length >= 3) {
         const first = polygonPoints[0];
         const dist = Math.hypot(pt.x - first.x, pt.y - first.y);
         if (dist <= 10 || e.detail === 2) {
-          const res = polygonPointsToMask(
-            polygonPoints,
-            canvasWidth,
-            canvasHeight
-          );
+          const res = polygonPointsToMask(polygonPoints, canvasWidth, canvasHeight);
           setPolygonPoints([]);
           if (res) {
             extractRectSelection(
@@ -455,95 +792,243 @@ export function CanvasWorkspace({
     }
 
     if (activeTool === 'wand') {
-      const base = baseCanvasRef.current;
-      if (!base) return;
-      const ctx = base.getContext('2d')!;
-      const imgData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-      const res = magicWandMask(imgData, pt.x, pt.y, tolerance);
+      if (!activeLayer || activeLayer.locked) {
+        setLockedNotice('Active layer is locked — unlock in Layers or add a new layer.');
+        return;
+      }
+      const lctx = activeLayer.canvas.getContext('2d')!;
+      const lx = Math.max(0, Math.min(activeLayer.canvas.width - 1, Math.round(pt.x - activeLayer.x)));
+      const ly = Math.max(0, Math.min(activeLayer.canvas.height - 1, Math.round(pt.y - activeLayer.y)));
+      const imgData = lctx.getImageData(
+        0,
+        0,
+        activeLayer.canvas.width,
+        activeLayer.canvas.height
+      );
+      const res = magicWandMask(imgData, lx, ly, tolerance);
       if (res) {
         extractRectSelection(
-          { x: res.x, y: res.y, width: res.width, height: res.height },
+          {
+            x: activeLayer.x + res.x,
+            y: activeLayer.y + res.y,
+            width: res.width,
+            height: res.height,
+          },
           res.mask
         );
       }
     }
   };
 
-  // Global window pointer move/up for smooth dragging beyond canvas edge
+  // Global mousemove & mouseup handlers
   useEffect(() => {
     const onWinMouseMove = (e: MouseEvent) => {
       const el = displayCanvasRef.current;
       if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const rawX = Math.floor((e.clientX - rect.left) / zoom);
-      const rawY = Math.floor((e.clientY - rect.top) / zoom);
-      const pt = {
-        x: Math.max(0, Math.min(canvasWidth - 1, rawX)),
-        y: Math.max(0, Math.min(canvasHeight - 1, rawY)),
-      };
+      const rawPt = eventToCanvasPoint(e, false);
+      const pt = eventToCanvasPoint(e, true);
 
-      if (rotatingRef.current && activeSelection) {
-        const { centerX, centerY } = rotatingRef.current;
-        const angleRad = Math.atan2(rawY - centerY, rawX - centerX);
-        const deg = (angleRad * 180) / Math.PI + 90;
-        const snapped = Math.round(deg * 10) / 10;
-        onSetSelection({ ...activeSelection, rotationDeg: snapped });
+      // 1. Rotating
+      if (rotatingRef.current) {
+        const r = rotatingRef.current;
+        const currPointerAngle =
+          (Math.atan2(rawPt.y - r.centerY, rawPt.x - r.centerX) * 180) / Math.PI;
+        const delta = currPointerAngle - r.startPointerAngle;
+        const snapped = snapRotationDeg(r.origRotation + delta, e.shiftKey);
+        setLiveAngleReadout({ deg: snapped, fine: e.shiftKey });
+
+        if (r.kind === 'selection' && activeSelection) {
+          onSetSelection({ ...activeSelection, rotationDeg: snapped });
+        } else if (r.kind === 'layers' && r.origLayers) {
+          const radDelta = ((snapped - r.origRotation) * Math.PI) / 180;
+          const cos = Math.cos(radDelta);
+          const sin = Math.sin(radDelta);
+          const origMap = new Map(r.origLayers.map((o) => [o.id, o]));
+          onUpdateTransformLayers(
+            (layer) => {
+              const orig = origMap.get(layer.id);
+              if (!orig) return layer;
+              const rx = orig.cx - r.centerX;
+              const ry = orig.cy - r.centerY;
+              const ncx = r.centerX + rx * cos - ry * sin;
+              const ncy = r.centerY + rx * sin + ry * cos;
+              return {
+                ...layer,
+                x: Math.round(ncx - orig.width / 2),
+                y: Math.round(ncy - orig.height / 2),
+                rotationDeg: snapRotationDeg(
+                  orig.rotationDeg + (snapped - r.origRotation),
+                  e.shiftKey
+                ),
+              };
+            },
+            r.origLayers.map((o) => o.id)
+          );
+        }
         return;
       }
 
-      if (dragPreviewRef.current && resolutionPreview) {
-        const dx = rawX - dragPreviewRef.current.startPt.x;
-        const dy = rawY - dragPreviewRef.current.startPt.y;
-        const nx = Math.max(
-          0,
-          Math.min(
-            canvasWidth - resolutionPreview.width,
-            dragPreviewRef.current.origX + dx
-          )
+      // 2. Resizing via 8 handles
+      if (resizeHandleRef.current) {
+        const rh = resizeHandleRef.current;
+        const dxScreen = (e.clientX - rh.startClientX) / zoom;
+        const dyScreen = (e.clientY - rh.startClientY) / zoom;
+        const rad = (-rh.rotationDeg * Math.PI) / 180;
+        const dx = dxScreen * Math.cos(rad) - dyScreen * Math.sin(rad);
+        const dy = dxScreen * Math.sin(rad) + dyScreen * Math.cos(rad);
+
+        let nx = rh.origBox.x;
+        let ny = rh.origBox.y;
+        let nw = rh.origBox.width;
+        let nh = rh.origBox.height;
+
+        if (rh.dir.includes('e')) nw = Math.max(4, rh.origBox.width + dx);
+        if (rh.dir.includes('s')) nh = Math.max(4, rh.origBox.height + dy);
+        if (rh.dir.includes('w')) {
+          const maxShift = rh.origBox.width - 4;
+          const shift = Math.min(maxShift, dx);
+          nx = rh.origBox.x + shift;
+          nw = rh.origBox.width - shift;
+        }
+        if (rh.dir.includes('n')) {
+          const maxShift = rh.origBox.height - 4;
+          const shift = Math.min(maxShift, dy);
+          ny = rh.origBox.y + shift;
+          nh = rh.origBox.height - shift;
+        }
+
+        if (e.shiftKey) {
+          const aspect = rh.origBox.width / Math.max(1, rh.origBox.height);
+          if (rh.dir === 'e' || rh.dir === 'w') {
+            nh = Math.max(4, nw / aspect);
+          } else if (rh.dir === 'n' || rh.dir === 's') {
+            nw = Math.max(4, nh * aspect);
+          } else {
+            const scale = Math.max(nw / rh.origBox.width, nh / rh.origBox.height);
+            nw = Math.max(4, rh.origBox.width * scale);
+            nh = Math.max(4, rh.origBox.height * scale);
+            if (rh.dir.includes('w')) nx = rh.origBox.x + rh.origBox.width - nw;
+            if (rh.dir.includes('n')) ny = rh.origBox.y + rh.origBox.height - nh;
+          }
+        }
+
+        const rnx = Math.round(nx);
+        const rny = Math.round(ny);
+        const rnw = Math.max(4, Math.round(nw));
+        const rnh = Math.max(4, Math.round(nh));
+
+        if (rh.kind === 'selection' && activeSelection) {
+          onSetSelection({
+            ...activeSelection,
+            x: rnx,
+            y: rny,
+            displayWidth: rnw,
+            displayHeight: rnh,
+          });
+        } else if (rh.kind === 'layers' && rh.origLayers) {
+          const sx = rnw / Math.max(1, rh.origBox.width);
+          const sy = rnh / Math.max(1, rh.origBox.height);
+          const origMap = new Map(rh.origLayers.map((o) => [o.id, o]));
+          onUpdateTransformLayers(
+            (layer) => {
+              const orig = origMap.get(layer.id);
+              if (!orig) return layer;
+              return {
+                ...layer,
+                x: Math.round(rnx + (orig.x - rh.origBox.x) * sx),
+                y: Math.round(rny + (orig.y - rh.origBox.y) * sy),
+                width: Math.max(4, Math.round(orig.width * sx)),
+                height: Math.max(4, Math.round(orig.height * sy)),
+              };
+            },
+            rh.origLayers.map((o) => o.id)
+          );
+        }
+        return;
+      }
+
+      // 3. Drag Move (preview, selection, or layers)
+      if (dragMoveRef.current) {
+        const dm = dragMoveRef.current;
+        const dx = rawPt.x - dm.startPt.x;
+        const dy = rawPt.y - dm.startPt.y;
+
+        if (dm.kind === 'preview' && resolutionPreview) {
+          onUpdateResolutionPreview({
+            ...resolutionPreview,
+            x: Math.max(0, Math.min(canvasWidth - resolutionPreview.width, dm.origX + dx)),
+            y: Math.max(0, Math.min(canvasHeight - resolutionPreview.height, dm.origY + dy)),
+          });
+        } else if (dm.kind === 'selection' && activeSelection) {
+          onSetSelection({
+            ...activeSelection,
+            x: dm.origX + dx,
+            y: dm.origY + dy,
+          });
+        } else if (dm.kind === 'layers' && dm.origLayers) {
+          const origMap = new Map(dm.origLayers.map((o) => [o.id, o]));
+          onUpdateTransformLayers(
+            (layer) => {
+              const orig = origMap.get(layer.id);
+              if (!orig) return layer;
+              return { ...layer, x: orig.x + dx, y: orig.y + dy };
+            },
+            dm.origLayers.map((o) => o.id)
+          );
+        }
+        return;
+      }
+
+      // 4. Freehand drawing
+      if (isDrawing && lastPtRef.current && activeDrawLayerRef.current) {
+        strokeOnLayer(
+          activeDrawLayerRef.current,
+          lastPtRef.current,
+          pt,
+          drawColorRef.current,
+          penSize,
+          isErasingRef.current
         );
-        const ny = Math.max(
-          0,
-          Math.min(
-            canvasHeight - resolutionPreview.height,
-            dragPreviewRef.current.origY + dy
-          )
-        );
-        onUpdateResolutionPreview({
-          ...resolutionPreview,
-          x: nx,
-          y: ny,
-        });
-        return;
-      }
-
-      if (dragSelectionRef.current && activeSelection) {
-        const dx = rawX - dragSelectionRef.current.startPt.x;
-        const dy = rawY - dragSelectionRef.current.startPt.y;
-        onSetSelection({
-          ...activeSelection,
-          x: dragSelectionRef.current.origX + dx,
-          y: dragSelectionRef.current.origY + dy,
-        });
-        return;
-      }
-
-      if (isDrawing && lastPtRef.current) {
-        drawBrushLine(lastPtRef.current, pt, drawColorRef.current, penSize);
         lastPtRef.current = pt;
         return;
       }
 
-      if (draftStartRef.current) {
-        const sx = draftStartRef.current.x;
-        const sy = draftStartRef.current.y;
-        const rx = Math.min(sx, pt.x);
-        const ry = Math.min(sy, pt.y);
-        const rw = Math.max(1, Math.abs(pt.x - sx) + 1);
-        const rh = Math.max(1, Math.abs(pt.y - sy) + 1);
-        setDraftRect({ x: rx, y: ry, width: rw, height: rh });
+      // 5. Shape drag drafting
+      if (shapeStartRef.current) {
+        const sx = shapeStartRef.current.x;
+        const sy = shapeStartRef.current.y;
+        let dx = pt.x - sx;
+        let dy = pt.y - sy;
+        if (e.shiftKey) {
+          const side = Math.max(Math.abs(dx), Math.abs(dy));
+          dx = dx >= 0 ? side : -side;
+          dy = dy >= 0 ? side : -side;
+        }
+        const rx = Math.min(sx, sx + dx);
+        const ry = Math.min(sy, sy + dy);
+        setDraftShapeRect({
+          x: rx,
+          y: ry,
+          width: Math.max(4, Math.abs(dx)),
+          height: Math.max(4, Math.abs(dy)),
+        });
         return;
       }
 
+      // 6. Rect selection drafting
+      if (draftStartRef.current) {
+        const sx = draftStartRef.current.x;
+        const sy = draftStartRef.current.y;
+        setDraftRect({
+          x: Math.min(sx, pt.x),
+          y: Math.min(sy, pt.y),
+          width: Math.max(1, Math.abs(pt.x - sx) + 1),
+          height: Math.max(1, Math.abs(pt.y - sy) + 1),
+        });
+        return;
+      }
+
+      // 7. Lasso drafting
       if (lassoPoints.length > 0 && activeTool === 'freeform') {
         setLassoPoints((prev) => [...prev, pt]);
       }
@@ -552,20 +1037,31 @@ export function CanvasWorkspace({
     const onWinMouseUp = () => {
       if (rotatingRef.current) {
         rotatingRef.current = null;
+        setLiveAngleReadout(null);
         return;
       }
-      if (dragPreviewRef.current) {
-        dragPreviewRef.current = null;
+      if (resizeHandleRef.current) {
+        resizeHandleRef.current = null;
         return;
       }
-      if (dragSelectionRef.current) {
-        dragSelectionRef.current = null;
+      if (dragMoveRef.current) {
+        dragMoveRef.current = null;
         return;
       }
       if (isDrawing) {
         setIsDrawing(false);
         lastPtRef.current = null;
-        onCanvasMutated(true);
+        activeDrawLayerRef.current = null;
+        onLayerMutated(true);
+        return;
+      }
+      if (shapeStartRef.current) {
+        shapeStartRef.current = null;
+        const box = draftShapeRect;
+        setDraftShapeRect(null);
+        if (box && box.width >= 6 && box.height >= 6) {
+          onCreateShapeLayer(box);
+        }
         return;
       }
       if (draftStartRef.current && draftRect) {
@@ -600,7 +1096,7 @@ export function CanvasWorkspace({
     };
   });
 
-  // Enter key completes polygon selection if drafting
+  // Polygon drafting Enter / Esc
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
@@ -609,11 +1105,7 @@ export function CanvasWorkspace({
         polygonPoints.length >= 3
       ) {
         e.preventDefault();
-        const res = polygonPointsToMask(
-          polygonPoints,
-          canvasWidth,
-          canvasHeight
-        );
+        const res = polygonPointsToMask(polygonPoints, canvasWidth, canvasHeight);
         setPolygonPoints([]);
         if (res) {
           extractRectSelection(
@@ -630,7 +1122,11 @@ export function CanvasWorkspace({
   });
 
   const cursorClass =
-    activeTool === 'pencil' || activeTool === 'eraser' || activeTool === 'fill'
+    activeTool === 'pencil' ||
+    activeTool === 'brush' ||
+    activeTool === 'eraser' ||
+    activeTool === 'fill' ||
+    activeTool === 'shape'
       ? 'cursor-crosshair'
       : activeTool === 'eyedropper'
       ? 'cursor-copy'
@@ -640,282 +1136,531 @@ export function CanvasWorkspace({
       ? 'cursor-text'
       : 'cursor-crosshair';
 
+  // Free hand Rotation handle safe placement (never clipped under top ribbon!)
+  const rotationHandlePlacement = useMemo(() => {
+    if (!activeTransformBox || !freeHandRotateActive) return null;
+    const topScreenY = activeTransformBox.y * zoom;
+    const bottomScreenY = (activeTransformBox.y + activeTransformBox.height) * zoom;
+    const halfW = (activeTransformBox.width / 2) * zoom;
+    const halfH = (activeTransformBox.height / 2) * zoom;
+
+    if (topScreenY >= 46) {
+      return { x1: 0, y1: -halfH, x2: 0, y2: -halfH - 28, cx: 0, cy: -halfH - 34 };
+    }
+    if (bottomScreenY + 46 <= canvasHeight * zoom + 80) {
+      return { x1: 0, y1: halfH, x2: 0, y2: halfH + 28, cx: 0, cy: halfH + 34 };
+    }
+    return { x1: halfW, y1: 0, x2: halfW + 28, y2: 0, cx: halfW + 34, cy: 0 };
+  }, [activeTransformBox, freeHandRotateActive, zoom, canvasHeight]);
+
+  // 8 interactive handle local positions
+  const handlePoints = useMemo(() => {
+    if (!activeTransformBox) return [];
+    const hw = (activeTransformBox.width * zoom) / 2;
+    const hh = (activeTransformBox.height * zoom) / 2;
+    return [
+      { dir: 'nw' as HandleDir, x: -hw, y: -hh },
+      { dir: 'n' as HandleDir, x: 0, y: -hh },
+      { dir: 'ne' as HandleDir, x: hw, y: -hh },
+      { dir: 'e' as HandleDir, x: hw, y: 0 },
+      { dir: 'se' as HandleDir, x: hw, y: hh },
+      { dir: 's' as HandleDir, x: 0, y: hh },
+      { dir: 'sw' as HandleDir, x: -hw, y: hh },
+      { dir: 'w' as HandleDir, x: -hw, y: 0 },
+    ];
+  }, [activeTransformBox, zoom]);
+
+  const cornerRotateZones = useMemo(() => {
+    if (!activeTransformBox) return [];
+    const hw = (activeTransformBox.width * zoom) / 2;
+    const hh = (activeTransformBox.height * zoom) / 2;
+    return [
+      { id: 'nw', x: -hw - 18, y: -hh - 18 },
+      { id: 'ne', x: hw + 4, y: -hh - 18 },
+      { id: 'se', x: hw + 4, y: hh + 4 },
+      { id: 'sw', x: -hw - 18, y: hh + 4 },
+    ];
+  }, [activeTransformBox, zoom]);
+
   return (
     <div
-      ref={scrollContainerRef}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        onScrollChange(el.scrollLeft, el.scrollTop);
+      className="flex-1 relative min-h-0 flex flex-col bg-[#CFD6E5] dark:bg-[#12151A]"
+      onDragEnter={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragOver(true);
       }}
-      className="flex-1 overflow-auto bg-[#CFD6E5] dark:bg-[#12151A] relative p-4"
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isDragOver) setIsDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.currentTarget === e.target) setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragOver(false);
+        if (e.dataTransfer?.files?.length) {
+          onDropFiles(e.dataTransfer.files);
+        }
+      }}
     >
-      {/* Floating banner for Select by Resolution Temporary Preview Mode */}
-      {resolutionPreview && (
-        <div className="sticky top-2 left-2 z-20 inline-flex items-center gap-3 px-3 py-1.5 mb-3 bg-[#1E2229] text-white border border-[#3B82F6] shadow-md text-[12px]">
-          <span className="font-semibold text-amber-300">
-            Select by resolution preview ({resolutionPreview.width} ×{' '}
-            {resolutionPreview.height}px)
-          </span>
-          <span className="opacity-85">
-            Drag or use Arrow Keys to position · Enter to commit · Esc to cancel
-          </span>
-          <button
-            type="button"
-            onClick={onCommitResolutionPreview}
-            className="px-2 py-0.5 bg-[#1979CA] hover:bg-[#156BB5] text-white text-[11px] font-medium cursor-pointer"
-          >
-            Confirm (Enter)
-          </button>
-          <button
-            type="button"
-            onClick={() => onUpdateResolutionPreview(null)}
-            className="px-2 py-0.5 bg-[#374151] hover:bg-[#4B5563] text-white text-[11px] cursor-pointer"
-          >
-            Cancel (Esc)
-          </button>
+      {/* DOCKED FIXED-OVERLAY BANNERS (NEVER SHIFT CANVAS POSITION!) */}
+      <div className="pointer-events-none absolute top-2 right-3 z-30 flex flex-col items-end gap-1.5">
+        {resolutionPreview && (
+          <div className="pointer-events-auto inline-flex items-center gap-3 px-3 py-1.5 bg-[#1E2229]/95 text-white border border-[#3B82F6] shadow-lg text-[12px]">
+            <span className="font-semibold text-amber-300 font-mono-tabular">
+              Select by resolution ({resolutionPreview.width} × {resolutionPreview.height}px)
+            </span>
+            <span className="opacity-85 hidden md:inline">
+              Drag / Arrow Keys · Enter commits · Esc cancels
+            </span>
+            <button
+              type="button"
+              onClick={onCommitResolutionPreview}
+              className="px-2 py-0.5 bg-[#1979CA] hover:bg-[#156BB5] text-white text-[11px] font-medium cursor-pointer"
+            >
+              Confirm (Enter)
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateResolutionPreview(null)}
+              className="px-2 py-0.5 bg-[#374151] hover:bg-[#4B5563] text-white text-[11px] cursor-pointer"
+            >
+              Cancel (Esc)
+            </button>
+          </div>
+        )}
+
+        {activeTransformBox && !resolutionPreview && (
+          <div className="pointer-events-auto inline-flex items-center gap-2.5 px-3 py-1.5 bg-[#1E2229]/95 text-white border border-[#FFB900] shadow-lg text-[12px]">
+            <span className="font-semibold text-amber-300">
+              {freeHandRotateActive
+                ? 'Free hand Rotation'
+                : activeSelection
+                ? 'Selection Transform'
+                : 'Layer Transform'}
+              :
+            </span>
+            <span className="font-mono-tabular">
+              {Math.round(activeTransformBox.width)} × {Math.round(activeTransformBox.height)}px ·{' '}
+              {activeTransformBox.rotationDeg.toFixed(0)}°
+            </span>
+            <span className="opacity-75 hidden lg:inline text-[11px]">
+              15° snap (Shift = 1° / aspect) · Enter apply · Esc cancel
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeSelection) onCommitSelection();
+                else onCommitLayerTransform();
+                onExitFreeHandRotate();
+              }}
+              className="px-2 py-0.5 bg-[#1979CA] hover:bg-[#156BB5] text-white text-[11px] font-medium cursor-pointer"
+            >
+              Apply (Enter)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeSelection) onCancelSelection();
+                else onCancelLayerTransform();
+                onExitFreeHandRotate();
+              }}
+              className="px-2 py-0.5 bg-[#374151] hover:bg-[#4B5563] text-white text-[11px] cursor-pointer"
+            >
+              Cancel (Esc)
+            </button>
+          </div>
+        )}
+
+        {lockedNotice && (
+          <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 bg-[#7C2D12]/95 text-amber-100 border border-amber-400 shadow-lg text-[12px]">
+            <span>{lockedNotice}</span>
+            <button
+              type="button"
+              onClick={() => {
+                onUnlockActiveLayer();
+                setLockedNotice(null);
+              }}
+              className="px-2 py-0.5 bg-amber-500 hover:bg-amber-400 text-black text-[11px] font-semibold cursor-pointer"
+            >
+              Unlock Layer
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Drag-and-Drop Overlay Highlight */}
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-0 z-40 border-4 border-dashed border-[#1979CA] bg-[#1979CA]/15 flex items-center justify-center">
+          <div className="px-5 py-3 bg-[#1E2229] text-white border border-[#60A5FA] shadow-xl text-[13px] font-semibold">
+            Drop image file to insert as new editable layer
+          </div>
         </div>
       )}
 
-      {/* Floating banner for Free hand Rotation mode */}
-      {freeHandRotateActive && activeSelection && (
-        <div className="sticky top-2 left-2 z-20 inline-flex items-center gap-3 px-3 py-1.5 mb-3 bg-[#1E2229] text-white border border-[#FFB900] shadow-md text-[12px]">
-          <span className="font-semibold text-amber-300">
-            Free hand Rotation:
-          </span>
-          <span className="font-mono-tabular">
-            {activeSelection.rotationDeg.toFixed(1)}°
-          </span>
-          <span className="opacity-80">
-            Drag top handle above selection to rotate
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              onCommitSelection();
-              onExitFreeHandRotate();
-            }}
-            className="px-2 py-0.5 bg-[#1979CA] hover:bg-[#156BB5] text-white text-[11px] font-medium cursor-pointer"
-          >
-            Apply
-          </button>
-        </div>
-      )}
-
-      {/* Canvas Container */}
+      {/* Strictly Anchored Scrollable Canvas Area (Top-Left Fixed Position) */}
       <div
-        className="relative inline-block shadow-[2px_3px_10px_rgba(0,0,0,0.18)] dark:shadow-[2px_3px_14px_rgba(0,0,0,0.55)] border border-[#9DA3AE] dark:border-[#343B46] checkerboard-bg"
-        style={{
-          width: `${canvasWidth * zoom}px`,
-          height: `${canvasHeight * zoom}px`,
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          onScrollChange(el.scrollLeft, el.scrollTop);
         }}
+        className="flex-1 overflow-auto p-4 relative"
       >
-        <canvas
-          ref={displayCanvasRef}
-          onMouseDown={handleMouseDown}
-          onContextMenu={(e) => e.preventDefault()}
-          onMouseMove={(e) => {
-            onCursorMove(eventToCanvasPoint(e));
-          }}
-          onMouseLeave={() => onCursorMove(null)}
+        <div
+          className={`relative inline-block shadow-[2px_3px_10px_rgba(0,0,0,0.18)] dark:shadow-[2px_3px_14px_rgba(0,0,0,0.55)] border border-[#9DA3AE] dark:border-[#343B46] ${
+            transparentCanvas ? 'checkerboard-bg' : 'bg-white'
+          }`}
           style={{
             width: `${canvasWidth * zoom}px`,
             height: `${canvasHeight * zoom}px`,
-            imageRendering: zoom >= 2 ? 'pixelated' : 'auto',
           }}
-          className={`block ${cursorClass}`}
-        />
-
-        {/* Gridlines Overlay */}
-        {showGridlines && (
-          <div
-            className="pointer-events-none absolute inset-0"
-            style={{
-              backgroundSize: `${Math.max(8, (zoom >= 4 ? 1 : 10) * zoom)}px ${Math.max(
-                8,
-                (zoom >= 4 ? 1 : 10) * zoom
-              )}px`,
-              backgroundImage:
-                'linear-gradient(to right, rgba(100,116,139,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(100,116,139,0.22) 1px, transparent 1px)',
-            }}
-          />
-        )}
-
-        {/* SVG Overlay for Marching Ants, Lasso, Polygon, Draft Rect, Resolution Preview, and Free-hand Rotation Handle */}
-        <svg
-          className="pointer-events-none absolute inset-0 overflow-visible"
-          width={canvasWidth * zoom}
-          height={canvasHeight * zoom}
         >
-          {/* Drafting rectangular selection */}
-          {draftRect && (
-            <rect
-              x={draftRect.x * zoom}
-              y={draftRect.y * zoom}
-              width={draftRect.width * zoom}
-              height={draftRect.height * zoom}
-              fill="rgba(25, 121, 202, 0.1)"
-              stroke="#1979CA"
-              strokeWidth={1.5}
-              strokeDasharray="4 4"
-              className="animate-march"
+          <canvas
+            ref={displayCanvasRef}
+            onMouseDown={handleMouseDown}
+            onDoubleClick={handleDoubleClick}
+            onContextMenu={(e) => e.preventDefault()}
+            onMouseMove={(e) => onCursorMove(eventToCanvasPoint(e))}
+            onMouseLeave={() => onCursorMove(null)}
+            style={{
+              width: `${canvasWidth * zoom}px`,
+              height: `${canvasHeight * zoom}px`,
+              imageRendering: zoom >= 2 ? 'pixelated' : 'auto',
+            }}
+            className={`block ${cursorClass}`}
+          />
+
+          {/* Gridlines Overlay */}
+          {showGridlines && (
+            <div
+              className="pointer-events-none absolute inset-0"
+              style={{
+                backgroundSize: `${Math.max(8, (zoom >= 4 ? 1 : 10) * zoom)}px ${Math.max(
+                  8,
+                  (zoom >= 4 ? 1 : 10) * zoom
+                )}px`,
+                backgroundImage:
+                  'linear-gradient(to right, rgba(100,116,139,0.24) 1px, transparent 1px), linear-gradient(to bottom, rgba(100,116,139,0.24) 1px, transparent 1px)',
+              }}
             />
           )}
 
-          {/* Drafting freeform lasso */}
-          {lassoPoints.length > 1 && (
-            <polyline
-              points={lassoPoints
-                .map((p) => `${p.x * zoom},${p.y * zoom}`)
-                .join(' ')}
-              fill="none"
-              stroke="#1979CA"
-              strokeWidth={1.5}
-              strokeDasharray="4 4"
-              className="animate-march"
-            />
-          )}
+          {/* SVG Interactive Overlay: Contours, Handles, Outside-Corner Rotation, Shape Draft & Preview */}
+          <svg
+            className="pointer-events-none absolute inset-0 overflow-visible"
+            width={canvasWidth * zoom}
+            height={canvasHeight * zoom}
+          >
+            {/* Drafting rectangular selection */}
+            {draftRect && (
+              <rect
+                x={draftRect.x * zoom}
+                y={draftRect.y * zoom}
+                width={draftRect.width * zoom}
+                height={draftRect.height * zoom}
+                fill="rgba(25, 121, 202, 0.1)"
+                stroke="#1979CA"
+                strokeWidth={1.5}
+                strokeDasharray="4 4"
+                className="animate-march"
+              />
+            )}
 
-          {/* Drafting polygon selection */}
-          {polygonPoints.length > 0 && (
-            <>
+            {/* Drafting shape bounding guide */}
+            {draftShapeRect && (
+              <rect
+                x={draftShapeRect.x * zoom}
+                y={draftShapeRect.y * zoom}
+                width={draftShapeRect.width * zoom}
+                height={draftShapeRect.height * zoom}
+                fill="none"
+                stroke="#1979CA"
+                strokeWidth={1.2}
+                strokeDasharray="4 3"
+              />
+            )}
+
+            {/* Drafting freeform lasso */}
+            {lassoPoints.length > 1 && (
               <polyline
-                points={polygonPoints
-                  .map((p) => `${p.x * zoom},${p.y * zoom}`)
-                  .join(' ')}
+                points={lassoPoints.map((p) => `${p.x * zoom},${p.y * zoom}`).join(' ')}
                 fill="none"
                 stroke="#1979CA"
                 strokeWidth={1.5}
                 strokeDasharray="4 4"
+                className="animate-march"
               />
-              {polygonPoints.map((p, idx) => (
-                <circle
-                  key={idx}
-                  cx={p.x * zoom}
-                  cy={p.y * zoom}
-                  r={idx === 0 ? 5 : 3}
-                  fill={idx === 0 ? '#FFB900' : '#1979CA'}
-                  stroke="#ffffff"
-                  strokeWidth={1}
+            )}
+
+            {/* Drafting polygon selection */}
+            {polygonPoints.length > 0 && (
+              <>
+                <polyline
+                  points={polygonPoints.map((p) => `${p.x * zoom},${p.y * zoom}`).join(' ')}
+                  fill="none"
+                  stroke="#1979CA"
+                  strokeWidth={1.5}
+                  strokeDasharray="4 4"
                 />
-              ))}
-            </>
-          )}
-
-          {/* Active committed selection outline & optional Free hand Rotation handle */}
-          {activeSelection && (
-            <g
-              transform={`translate(${
-                (activeSelection.x + activeSelection.width / 2) * zoom
-              }, ${(activeSelection.y + activeSelection.height / 2) * zoom}) rotate(${
-                activeSelection.rotationDeg
-              })`}
-            >
-              <rect
-                x={(-activeSelection.width / 2) * zoom}
-                y={(-activeSelection.height / 2) * zoom}
-                width={activeSelection.width * zoom}
-                height={activeSelection.height * zoom}
-                fill="none"
-                stroke="#ffffff"
-                strokeWidth={1.5}
-              />
-              <rect
-                x={(-activeSelection.width / 2) * zoom}
-                y={(-activeSelection.height / 2) * zoom}
-                width={activeSelection.width * zoom}
-                height={activeSelection.height * zoom}
-                fill="none"
-                stroke="#111827"
-                strokeWidth={1.5}
-                strokeDasharray="4 4"
-                className="animate-march"
-              />
-
-              {freeHandRotateActive && (
-                <>
-                  <line
-                    x1={0}
-                    y1={(-activeSelection.height / 2) * zoom}
-                    x2={0}
-                    y2={(-activeSelection.height / 2) * zoom - 28}
-                    stroke="#1979CA"
-                    strokeWidth={1.5}
-                  />
+                {polygonPoints.map((p, idx) => (
                   <circle
-                    cx={0}
-                    cy={(-activeSelection.height / 2) * zoom - 34}
-                    r={8}
-                    fill="#FFB900"
-                    stroke="#1E1E1E"
-                    strokeWidth={1.5}
-                    className="pointer-events-auto cursor-grab"
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      rotatingRef.current = {
-                        centerX: activeSelection.x + activeSelection.width / 2,
-                        centerY: activeSelection.y + activeSelection.height / 2,
-                      };
-                    }}
+                    key={idx}
+                    cx={p.x * zoom}
+                    cy={p.y * zoom}
+                    r={idx === 0 ? 5 : 3}
+                    fill={idx === 0 ? '#FFB900' : '#1979CA'}
+                    stroke="#ffffff"
+                    strokeWidth={1}
                   />
-                </>
-              )}
-            </g>
-          )}
+                ))}
+              </>
+            )}
 
-          {/* Temporary Preview Mode (Select by resolution) */}
-          {resolutionPreview && (
-            <g>
-              <rect
-                x={resolutionPreview.x * zoom}
-                y={resolutionPreview.y * zoom}
-                width={resolutionPreview.width * zoom}
-                height={resolutionPreview.height * zoom}
-                fill="rgba(25, 121, 202, 0.14)"
-                stroke="#FFFFFF"
-                strokeWidth={2}
-              />
-              <rect
-                x={resolutionPreview.x * zoom}
-                y={resolutionPreview.y * zoom}
-                width={resolutionPreview.width * zoom}
-                height={resolutionPreview.height * zoom}
-                fill="none"
-                stroke="#FFB900"
-                strokeWidth={2}
-                strokeDasharray="6 4"
-                className="animate-march"
-              />
-            </g>
-          )}
-        </svg>
+            {/* Active Selection or Movable Layer Transform Box + 8 Resize Handles + Outside-Corner Rotate */}
+            {activeTransformBox && (
+              <g
+                transform={`translate(${
+                  (activeTransformBox.x + activeTransformBox.width / 2) * zoom
+                }, ${(activeTransformBox.y + activeTransformBox.height / 2) * zoom}) rotate(${
+                  activeTransformBox.rotationDeg
+                })`}
+              >
+                {/* True Contour Marching Ants when non-rectangular mask is present */}
+                {activeSelection?.contourPath ? (
+                  <>
+                    <g
+                      transform={`translate(${
+                        (-activeTransformBox.width * zoom) / 2
+                      }, ${(-activeTransformBox.height * zoom) / 2}) scale(${
+                        (activeTransformBox.width / activeSelection.width) * zoom
+                      }, ${(activeTransformBox.height / activeSelection.height) * zoom})`}
+                    >
+                      <path
+                        d={activeSelection.contourPath}
+                        fill="none"
+                        stroke="#ffffff"
+                        strokeWidth={1.6 / zoom}
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      <path
+                        d={activeSelection.contourPath}
+                        fill="none"
+                        stroke="#111827"
+                        strokeWidth={1.6 / zoom}
+                        strokeDasharray="4 4"
+                        vectorEffect="non-scaling-stroke"
+                        className="animate-march"
+                      />
+                    </g>
+                    {/* Subtle outer transform bounding guide for handles */}
+                    <rect
+                      x={(-activeTransformBox.width / 2) * zoom}
+                      y={(-activeTransformBox.height / 2) * zoom}
+                      width={activeTransformBox.width * zoom}
+                      height={activeTransformBox.height * zoom}
+                      fill="none"
+                      stroke="rgba(25, 121, 202, 0.55)"
+                      strokeWidth={1}
+                      strokeDasharray="3 3"
+                    />
+                  </>
+                ) : (
+                  <>
+                    <rect
+                      x={(-activeTransformBox.width / 2) * zoom}
+                      y={(-activeTransformBox.height / 2) * zoom}
+                      width={activeTransformBox.width * zoom}
+                      height={activeTransformBox.height * zoom}
+                      fill="none"
+                      stroke="#ffffff"
+                      strokeWidth={1.5}
+                    />
+                    <rect
+                      x={(-activeTransformBox.width / 2) * zoom}
+                      y={(-activeTransformBox.height / 2) * zoom}
+                      width={activeTransformBox.width * zoom}
+                      height={activeTransformBox.height * zoom}
+                      fill="none"
+                      stroke="#111827"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 4"
+                      className="animate-march"
+                    />
+                  </>
+                )}
 
-        {/* Inline Text Input Box */}
-        {textInputState && (
-          <textarea
-            autoFocus
-            value={textInputState.value}
-            onChange={(e) =>
-              setTextInputState({ ...textInputState, value: e.target.value })
-            }
-            onBlur={commitTextToCanvas}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                commitTextToCanvas();
-              } else if (e.key === 'Escape') {
-                setTextInputState(null);
+                {/* Outside-Corner Invisible Rotation Hit Zones */}
+                {cornerRotateZones.map((zone) => (
+                  <rect
+                    key={`rot-${zone.id}`}
+                    x={zone.x}
+                    y={zone.y}
+                    width={16}
+                    height={16}
+                    fill="transparent"
+                    style={{ cursor: ROTATE_CURSOR }}
+                    className="pointer-events-auto"
+                    onMouseDown={(e) =>
+                      startRotationInteraction(e, activeTransformBox.kind)
+                    }
+                  />
+                ))}
+
+                {/* 8 Interactive MS Paint Square Resize Handles */}
+                {handlePoints.map((hp) => (
+                  <rect
+                    key={hp.dir}
+                    x={hp.x - 4}
+                    y={hp.y - 4}
+                    width={8}
+                    height={8}
+                    fill="#FFFFFF"
+                    stroke="#111827"
+                    strokeWidth={1.2}
+                    style={{ cursor: HANDLE_CURSORS[hp.dir] }}
+                    className="pointer-events-auto"
+                    onMouseDown={(e) =>
+                      startResizeInteraction(e, hp.dir, activeTransformBox.kind)
+                    }
+                  />
+                ))}
+
+                {/* Optional Safe-Clamped Free Hand Rotation Lollipop Handle */}
+                {rotationHandlePlacement && (
+                  <>
+                    <line
+                      x1={rotationHandlePlacement.x1}
+                      y1={rotationHandlePlacement.y1}
+                      x2={rotationHandlePlacement.x2}
+                      y2={rotationHandlePlacement.y2}
+                      stroke="#1979CA"
+                      strokeWidth={1.5}
+                    />
+                    <circle
+                      cx={rotationHandlePlacement.cx}
+                      cy={rotationHandlePlacement.cy}
+                      r={8}
+                      fill="#FFB900"
+                      stroke="#1E1E1E"
+                      strokeWidth={1.5}
+                      style={{ cursor: ROTATE_CURSOR }}
+                      className="pointer-events-auto"
+                      onMouseDown={(e) =>
+                        startRotationInteraction(e, activeTransformBox.kind)
+                      }
+                    />
+                  </>
+                )}
+
+                {/* Live Angle Readout Badge While Rotating */}
+                {liveAngleReadout && (
+                  <g
+                    transform={`translate(0, ${
+                      (-activeTransformBox.height / 2) * zoom - 48
+                    })`}
+                  >
+                    <rect
+                      x={-34}
+                      y={-12}
+                      width={68}
+                      height={22}
+                      rx={3}
+                      fill="#111827"
+                      stroke="#FFB900"
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={0}
+                      y={3}
+                      textAnchor="middle"
+                      fill="#FBBF24"
+                      fontSize={11}
+                      fontWeight={700}
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {liveAngleReadout.deg}°{liveAngleReadout.fine ? ' fine' : ''}
+                    </text>
+                  </g>
+                )}
+              </g>
+            )}
+
+            {/* Temporary Preview Mode (Select by resolution) */}
+            {resolutionPreview && (
+              <g>
+                <rect
+                  x={resolutionPreview.x * zoom}
+                  y={resolutionPreview.y * zoom}
+                  width={resolutionPreview.width * zoom}
+                  height={resolutionPreview.height * zoom}
+                  fill="rgba(25, 121, 202, 0.14)"
+                  stroke="#FFFFFF"
+                  strokeWidth={2}
+                />
+                <rect
+                  x={resolutionPreview.x * zoom}
+                  y={resolutionPreview.y * zoom}
+                  width={resolutionPreview.width * zoom}
+                  height={resolutionPreview.height * zoom}
+                  fill="none"
+                  stroke="#FFB900"
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  className="animate-march"
+                />
+              </g>
+            )}
+          </svg>
+
+          {/* Inline Text Tool Box (Supports Contextual Font, B/I/U/S, Opaque/Transparent Background) */}
+          {textInputState && (
+            <textarea
+              autoFocus
+              value={textInputState.value}
+              onChange={(e) =>
+                setTextInputState({ ...textInputState, value: e.target.value })
               }
-            }}
-            placeholder="Type text..."
-            style={{
-              left: `${textInputState.x * zoom}px`,
-              top: `${textInputState.y * zoom}px`,
-              color: color1,
-              fontSize: `${Math.max(14, penSize * 2) * zoom}px`,
-            }}
-            className="absolute z-20 min-w-[140px] min-h-[36px] p-1 border border-dashed border-[#1979CA] bg-white/80 dark:bg-black/50 outline-none resize font-semibold leading-tight"
-          />
-        )}
+              onBlur={commitTextOverlay}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  commitTextOverlay();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setTextInputState(null);
+                }
+              }}
+              placeholder="Type text..."
+              style={{
+                left: `${textInputState.x * zoom}px`,
+                top: `${textInputState.y * zoom}px`,
+                color: resolveBaseHexColor(color1),
+                backgroundColor:
+                  textStyle.backgroundMode === 'opaque'
+                    ? resolveBaseHexColor(color2)
+                    : 'rgba(255, 255, 255, 0.25)',
+                fontFamily: `"${textStyle.fontFamily}", sans-serif`,
+                fontSize: `${textStyle.fontSize * zoom}px`,
+                fontWeight: textStyle.bold ? 700 : 400,
+                fontStyle: textStyle.italic ? 'italic' : 'normal',
+                textDecoration: [
+                  textStyle.underline ? 'underline' : '',
+                  textStyle.strikethrough ? 'line-through' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ') || 'none',
+              }}
+              className="absolute z-20 min-w-[160px] min-h-[42px] p-1.5 border border-dashed border-[#1979CA] outline-none resize leading-tight"
+            />
+          )}
+        </div>
       </div>
     </div>
   );

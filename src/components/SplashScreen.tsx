@@ -32,28 +32,26 @@ export function SplashScreen({ theme, onComplete }: SplashScreenProps) {
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-center justify-center ${
+      className={`h-screen w-screen flex items-center justify-center ${
         theme === 'dark'
-          ? 'bg-[#12151A] text-slate-100'
-          : 'bg-[#E9EDF4] text-[#1E1E1E]'
+          ? 'bg-[#0E1116] text-slate-100'
+          : 'bg-[#DCE2EC] text-[#1E1E1E]'
       }`}
     >
       <div
-        className={`w-full max-w-[480px] mx-4 border shadow-lg px-8 py-9 ${
+        className={`w-full max-w-[480px] mx-4 border shadow-2xl ${
           theme === 'dark'
             ? 'bg-[#1E2229] border-[#343B46]'
-            : 'bg-white border-[#C8CED8]'
+            : 'bg-white border-[#B8C0CE]'
         }`}
       >
-        {/* Classic Paint-inspired accent top rule */}
         <div
-          className={`h-1.5 w-full mb-7 ${
+          className={`h-1.5 w-full ${
             theme === 'dark' ? 'bg-[#D97706]' : 'bg-[#FFB900]'
           }`}
         />
 
-        {/* Exact vertical row order: 1. Software Name, 2. Creator Name, 3. Progress Bar */}
-        <div className="flex flex-col items-center text-center gap-3">
+        <div className="px-8 py-9 flex flex-col items-center text-center gap-3">
           <h1 className="text-xl font-bold tracking-tight text-balance">
             Advanced Pixel Resolution Calculator
           </h1>

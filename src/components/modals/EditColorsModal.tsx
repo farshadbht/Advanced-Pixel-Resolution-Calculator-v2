@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { PaintModalShell } from '../PaintModalShell';
+import { resolveBaseHexColor } from '../../constants/palette';
 import { hexToRgb, rgbToHex } from '../../utils/canvasAlgorithms';
 
 interface EditColorsModalProps {
@@ -15,7 +16,7 @@ export function EditColorsModal({
   onApply,
   onClose,
 }: EditColorsModalProps) {
-  const [hex, setHex] = useState<string>(initialColor);
+  const [hex, setHex] = useState<string>(() => resolveBaseHexColor(initialColor));
   const [slot, setSlot] = useState<1 | 2>(activeSlot);
 
   const rgb = hexToRgb(hex);

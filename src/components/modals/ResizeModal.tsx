@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { PaintModalShell } from '../PaintModalShell';
 
 interface ResizeModalProps {
+  isSelectionResize: boolean;
   currentWidth: number;
   currentHeight: number;
   onApply: (newWidth: number, newHeight: number) => void;
@@ -9,6 +10,7 @@ interface ResizeModalProps {
 }
 
 export function ResizeModal({
+  isSelectionResize,
   currentWidth,
   currentHeight,
   onApply,
@@ -22,10 +24,6 @@ export function ResizeModal({
   const [maintainAspect, setMaintainAspect] = useState<boolean>(true);
 
   const ratio = currentWidth / Math.max(1, currentHeight);
-
-  const handleModeChange = (next: 'percentage' | 'pixels') => {
-    setMode(next);
-  };
 
   const handleHorizChange = (raw: string) => {
     const val = Math.max(1, Math.round(Number(raw) || 1));
@@ -83,8 +81,19 @@ export function ResizeModal({
   };
 
   return (
-    <PaintModalShell title="Resize" onClose={onClose} widthClass="w-[310px]">
+    <PaintModalShell
+      title={isSelectionResize ? 'Resize Selection' : 'Resize Canvas'}
+      onClose={onClose}
+      widthClass="w-[330px]"
+    >
       <form onSubmit={handleSubmit} className="space-y-4">
+        {isSelectionResize && (
+          <div className="px-2.5 py-1.5 bg-[#E5F1FB] dark:bg-[#253549] border border-[#90C2EE] dark:border-[#3B6998] text-[11.5px]">
+            Active selection detected ({currentWidth} × {currentHeight}px). Only
+            the selected area will be resized.
+          </div>
+        )}
+
         <fieldset className="border border-[#D0D4DC] dark:border-[#3D4552] p-3 space-y-3">
           <legend className="px-1.5 text-[12px] font-medium">Resize</legend>
 
@@ -95,7 +104,7 @@ export function ResizeModal({
                 type="radio"
                 name="resizeMode"
                 checked={mode === 'percentage'}
-                onChange={() => handleModeChange('percentage')}
+                onChange={() => setMode('percentage')}
                 className="accent-[#1979CA]"
               />
               <span>Percentage</span>
@@ -105,7 +114,7 @@ export function ResizeModal({
                 type="radio"
                 name="resizeMode"
                 checked={mode === 'pixels'}
-                onChange={() => handleModeChange('pixels')}
+                onChange={() => setMode('pixels')}
                 className="accent-[#1979CA]"
               />
               <span>Pixels</span>
@@ -123,7 +132,7 @@ export function ResizeModal({
               max={16384}
               value={mode === 'percentage' ? horizPct : horizPx}
               onChange={(e) => handleHorizChange(e.target.value)}
-              className="h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#16191F] font-mono-tabular"
+              className="w-full min-w-0 h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#16191F] font-mono-tabular"
             />
           </div>
 
@@ -138,7 +147,7 @@ export function ResizeModal({
               max={16384}
               value={mode === 'percentage' ? vertPct : vertPx}
               onChange={(e) => handleVertChange(e.target.value)}
-              className="h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#16191F] font-mono-tabular"
+              className="w-full min-w-0 h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#16191F] font-mono-tabular"
             />
           </div>
 

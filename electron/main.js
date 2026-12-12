@@ -28,7 +28,7 @@ function writeRecentList(entries) {
     const storePath = getRecentStorePath();
     fs.writeFileSync(storePath, JSON.stringify(entries.slice(0, MAX_RECENT), null, 2), 'utf-8');
   } catch {
-    // Ignore persistence errors on locked userData paths
+    // Ignore persistence errors
   }
 }
 
@@ -50,6 +50,7 @@ function pushRecentEntry(filePath) {
 
 function mimeFromExtension(filePath) {
   const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.psd') return 'application/octet-stream';
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.webp') return 'image/webp';
   if (ext === '.bmp') return 'image/bmp';
@@ -60,13 +61,15 @@ function mimeFromExtension(filePath) {
 function dataUrlToBuffer(dataUrl) {
   const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
   if (!match) {
-    throw new Error('Invalid image data URL');
+    throw new Error('Invalid data URL');
   }
   return Buffer.from(match[2], 'base64');
 }
 
 function buildFilterForFormat(format) {
   switch ((format || 'png').toLowerCase()) {
+    case 'psd':
+      return [{ name: 'Photoshop Document', extensions: ['psd'] }];
     case 'jpeg':
     case 'jpg':
       return [{ name: 'JPEG Image', extensions: ['jpg', 'jpeg'] }];
@@ -80,13 +83,34 @@ function buildFilterForFormat(format) {
 }
 
 let mainWindow = null;
+let splashWindow = null;
 
-function createWindow() {
+function createWindows() {
+  // 1. Standalone frameless 3-second splash window (appears BEFORE main window)
+  splashWindow = new BrowserWindow({
+    width: 480,
+    height: 250,
+    frame: false,
+    resizable: false,
+    movable: true,
+    center: true,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    backgroundColor: '#FFFFFF',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  splashWindow.loadFile(path.join(__dirname, 'splash.html'));
+
+  // 2. Main editor window created hidden until splash finishes at 3.0s
   mainWindow = new BrowserWindow({
-    width: 1380,
-    height: 860,
-    minWidth: 960,
-    minHeight: 640,
+    width: 1400,
+    height: 880,
+    minWidth: 980,
+    minHeight: 660,
+    show: false,
     title: 'Advanced Pixel Resolution Calculator',
     autoHideMenuBar: true,
     backgroundColor: '#F5F6F7',
@@ -102,10 +126,38 @@ function createWindow() {
 
   const startUrl = process.env.ELECTRON_START_URL;
   if (startUrl && !app.isPackaged) {
-    mainWindow.loadURL(startUrl);
+    const sep = startUrl.includes('?') ? '&' : '?';
+    mainWindow.loadURL(`${startUrl}${sep}electronSplash=1`);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+      query: { electronSplash: '1' },
+    });
   }
+
+  let mainLoaded = false;
+  let splashElapsed = false;
+
+  const revealMain = () => {
+    if (!mainLoaded || !splashElapsed) return;
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      splashWindow.close();
+      splashWindow = null;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  };
+
+  mainWindow.once('ready-to-show', () => {
+    mainLoaded = true;
+    revealMain();
+  });
+
+  setTimeout(() => {
+    splashElapsed = true;
+    revealMain();
+  }, 3000);
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -113,11 +165,11 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  createWindow();
+  createWindows();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      createWindows();
     }
   });
 });
@@ -130,13 +182,15 @@ app.on('window-all-closed', () => {
 
 ipcMain.handle('dialog:openImage', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
-    title: 'Open Image',
+    title: 'Open Project or Image',
     properties: ['openFile'],
     filters: [
       {
-        name: 'Images',
-        extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'],
+        name: 'Projects & Images',
+        extensions: ['psd', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'],
       },
+      { name: 'Photoshop Document', extensions: ['psd'] },
+      { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] },
       { name: 'All Files', extensions: ['*'] },
     ],
   });
@@ -147,15 +201,27 @@ ipcMain.handle('dialog:openImage', async () => {
 
   const filePath = result.filePaths[0];
   const buffer = fs.readFileSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
   const mime = mimeFromExtension(filePath);
-  const dataUrl = `data:${mime};base64,${buffer.toString('base64')}`;
   const recent = pushRecentEntry(filePath);
+
+  if (ext === '.psd') {
+    return {
+      canceled: false,
+      filePath,
+      fileName: path.basename(filePath),
+      isPsd: true,
+      base64Data: buffer.toString('base64'),
+      recent,
+    };
+  }
 
   return {
     canceled: false,
     filePath,
     fileName: path.basename(filePath),
-    dataUrl,
+    isPsd: false,
+    dataUrl: `data:${mime};base64,${buffer.toString('base64')}`,
     recent,
   };
 });
@@ -165,31 +231,47 @@ ipcMain.handle('fs:readImagePath', async (_event, filePath) => {
     return { found: false };
   }
   const buffer = fs.readFileSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
   const mime = mimeFromExtension(filePath);
-  const dataUrl = `data:${mime};base64,${buffer.toString('base64')}`;
   const recent = pushRecentEntry(filePath);
+
+  if (ext === '.psd') {
+    return {
+      found: true,
+      filePath,
+      fileName: path.basename(filePath),
+      isPsd: true,
+      base64Data: buffer.toString('base64'),
+      recent,
+    };
+  }
+
   return {
     found: true,
     filePath,
     fileName: path.basename(filePath),
-    dataUrl,
+    isPsd: false,
+    dataUrl: `data:${mime};base64,${buffer.toString('base64')}`,
     recent,
   };
 });
 
 ipcMain.handle('dialog:saveImage', async (_event, payload) => {
-  const { filePath, suggestedName, dataUrl, format } = payload || {};
+  const { filePath, suggestedName, dataUrl, base64Data, format } = payload || {};
   let targetPath = filePath;
 
   if (!targetPath) {
+    const ext = (format || 'psd').toLowerCase();
+    const defaultName = suggestedName || `project.${ext}`;
     const result = await dialog.showSaveDialog(mainWindow, {
-      title: 'Save Image',
-      defaultPath: suggestedName || 'untitled.png',
+      title: 'Save Project / Image',
+      defaultPath: defaultName,
       filters: [
-        { name: 'PNG Image', extensions: ['png'] },
-        { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
-        { name: 'WebP Image', extensions: ['webp'] },
-        { name: 'Bitmap Image', extensions: ['bmp'] },
+        { name: 'Photoshop Document (.psd)', extensions: ['psd'] },
+        { name: 'PNG Image (.png)', extensions: ['png'] },
+        { name: 'JPEG Image (.jpg)', extensions: ['jpg', 'jpeg'] },
+        { name: 'WebP Image (.webp)', extensions: ['webp'] },
+        { name: 'Bitmap Image (.bmp)', extensions: ['bmp'] },
       ],
     });
     if (result.canceled || !result.filePath) {
@@ -198,7 +280,9 @@ ipcMain.handle('dialog:saveImage', async (_event, payload) => {
     targetPath = result.filePath;
   }
 
-  const buffer = dataUrlToBuffer(dataUrl);
+  const buffer = base64Data
+    ? Buffer.from(base64Data, 'base64')
+    : dataUrlToBuffer(dataUrl);
   fs.writeFileSync(targetPath, buffer);
   const recent = pushRecentEntry(targetPath);
 
@@ -206,13 +290,13 @@ ipcMain.handle('dialog:saveImage', async (_event, payload) => {
     canceled: false,
     filePath: targetPath,
     fileName: path.basename(targetPath),
-    format: format || path.extname(targetPath).replace('.', '') || 'png',
+    format: format || path.extname(targetPath).replace('.', '') || 'psd',
     recent,
   };
 });
 
 ipcMain.handle('dialog:exportImage', async (_event, payload) => {
-  const { suggestedName, dataUrl, format } = payload || {};
+  const { suggestedName, dataUrl, base64Data, format } = payload || {};
   const ext = (format || 'png').toLowerCase() === 'jpeg' ? 'jpg' : (format || 'png').toLowerCase();
   const baseName = (suggestedName || 'untitled').replace(/\.[^/.]+$/, '');
 
@@ -226,7 +310,9 @@ ipcMain.handle('dialog:exportImage', async (_event, payload) => {
     return { canceled: true };
   }
 
-  const buffer = dataUrlToBuffer(dataUrl);
+  const buffer = base64Data
+    ? Buffer.from(base64Data, 'base64')
+    : dataUrlToBuffer(dataUrl);
   fs.writeFileSync(result.filePath, buffer);
 
   return {

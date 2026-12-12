@@ -1,6 +1,6 @@
 import { ExportFormat, RecentPicture } from '../types/editor';
 
-const RECENT_STORAGE_KEY = 'aprc_recent_pictures_v1';
+const RECENT_STORAGE_KEY = 'aprc_recent_pictures_v2';
 const THEME_STORAGE_KEY = 'aprc_theme_mode_v1';
 const MAX_RECENT = 7;
 
@@ -23,6 +23,24 @@ export function saveThemePreference(theme: 'light' | 'dark'): void {
   } catch {
     // Ignore storage quota errors
   }
+}
+
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
 }
 
 export async function loadRecentPictures(): Promise<RecentPicture[]> {
@@ -56,7 +74,6 @@ export function pushBrowserRecentPicture(entry: RecentPicture): RecentPicture[] 
   }
 
   const filtered = existing.filter((item) => item.fileName !== entry.fileName);
-  // Keep compact dataUrl in browser fallback if under reasonable size (~450KB)
   const safeEntry: RecentPicture = {
     fileName: entry.fileName,
     filePath: entry.filePath,
@@ -68,7 +85,6 @@ export function pushBrowserRecentPicture(entry: RecentPicture): RecentPicture[] 
   try {
     localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(updated));
   } catch {
-    // Retry without dataUrl if localStorage is tight
     const slim = updated.map((u) => ({
       fileName: u.fileName,
       filePath: u.filePath,
@@ -83,53 +99,96 @@ export function pushBrowserRecentPicture(entry: RecentPicture): RecentPicture[] 
   return updated;
 }
 
-export function triggerBrowserDownload(dataUrl: string, fileName: string): void {
+export function triggerBrowserDownload(hrefOrBlob: string | Blob, fileName: string): void {
   const link = document.createElement('a');
-  link.href = dataUrl;
+  let objectUrl: string | null = null;
+  if (hrefOrBlob instanceof Blob) {
+    objectUrl = URL.createObjectURL(hrefOrBlob);
+    link.href = objectUrl;
+  } else {
+    link.href = hrefOrBlob;
+  }
   link.download = fileName;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  if (objectUrl) {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
 }
 
-export async function openImageWithBridge(): Promise<{
+export async function openImageWithBridge(acceptPsd = true): Promise<{
   canceled: boolean;
   fileName?: string;
   filePath?: string;
+  isPsd?: boolean;
+  arrayBuffer?: ArrayBuffer;
   dataUrl?: string;
   recent?: RecentPicture[];
 }> {
   if (isElectronEnv() && window.desktopBridge) {
-    return window.desktopBridge.openImage();
+    const res = await window.desktopBridge.openImage();
+    if (res.canceled) return { canceled: true };
+    if (res.isPsd && res.base64Data) {
+      return {
+        canceled: false,
+        fileName: res.fileName,
+        filePath: res.filePath,
+        isPsd: true,
+        arrayBuffer: base64ToArrayBuffer(res.base64Data),
+        recent: res.recent,
+      };
+    }
+    return res;
   }
 
   return new Promise((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/png,image/jpeg,image/webp,image/bmp,image/gif,.png,.jpg,.jpeg,.webp,.bmp';
+    input.accept = acceptPsd
+      ? '.psd,image/png,image/jpeg,image/webp,image/bmp,image/gif,.png,.jpg,.jpeg,.webp,.bmp'
+      : 'image/png,image/jpeg,image/webp,image/bmp,image/gif,.png,.jpg,.jpeg,.webp,.bmp';
     input.onchange = () => {
       const file = input.files?.[0];
       if (!file) {
         resolve({ canceled: true });
         return;
       }
+      const isPsd = file.name.toLowerCase().endsWith('.psd');
       const reader = new FileReader();
       reader.onload = () => {
-        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-        const recent = pushBrowserRecentPicture({
-          fileName: file.name,
-          dataUrl,
-          updatedAt: Date.now(),
-        });
-        resolve({
-          canceled: false,
-          fileName: file.name,
-          dataUrl,
-          recent,
-        });
+        if (isPsd && reader.result instanceof ArrayBuffer) {
+          const recent = pushBrowserRecentPicture({
+            fileName: file.name,
+            updatedAt: Date.now(),
+          });
+          resolve({
+            canceled: false,
+            fileName: file.name,
+            isPsd: true,
+            arrayBuffer: reader.result,
+            recent,
+          });
+        } else if (typeof reader.result === 'string') {
+          const recent = pushBrowserRecentPicture({
+            fileName: file.name,
+            dataUrl: reader.result,
+            updatedAt: Date.now(),
+          });
+          resolve({
+            canceled: false,
+            fileName: file.name,
+            isPsd: false,
+            dataUrl: reader.result,
+            recent,
+          });
+        } else {
+          resolve({ canceled: true });
+        }
       };
       reader.onerror = () => resolve({ canceled: true });
-      reader.readAsDataURL(file);
+      if (isPsd) reader.readAsArrayBuffer(file);
+      else reader.readAsDataURL(file);
     };
     input.click();
   });
@@ -138,7 +197,8 @@ export async function openImageWithBridge(): Promise<{
 export async function saveImageWithBridge(payload: {
   filePath?: string;
   suggestedName: string;
-  dataUrl: string;
+  dataUrl?: string;
+  psdBytes?: Uint8Array;
   format: ExportFormat;
 }): Promise<{
   canceled: boolean;
@@ -147,13 +207,27 @@ export async function saveImageWithBridge(payload: {
   recent?: RecentPicture[];
 }> {
   if (isElectronEnv() && window.desktopBridge) {
-    return window.desktopBridge.saveImage(payload);
+    return window.desktopBridge.saveImage({
+      filePath: payload.filePath,
+      suggestedName: payload.suggestedName,
+      dataUrl: payload.dataUrl,
+      base64Data: payload.psdBytes ? uint8ArrayToBase64(payload.psdBytes) : undefined,
+      format: payload.format,
+    });
   }
 
   const ext = payload.format === 'jpeg' ? 'jpg' : payload.format;
   const baseName = payload.suggestedName.replace(/\.[^/.]+$/, '');
   const downloadName = `${baseName}.${ext}`;
-  triggerBrowserDownload(payload.dataUrl, downloadName);
+
+  if (payload.psdBytes) {
+    const copy = new Uint8Array(payload.psdBytes);
+    const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
+    triggerBrowserDownload(blob, downloadName);
+  } else if (payload.dataUrl) {
+    triggerBrowserDownload(payload.dataUrl, downloadName);
+  }
+
   const recent = pushBrowserRecentPicture({
     fileName: downloadName,
     dataUrl: payload.dataUrl,
@@ -168,16 +242,27 @@ export async function saveImageWithBridge(payload: {
 
 export async function exportImageWithBridge(payload: {
   suggestedName: string;
-  dataUrl: string;
+  dataUrl?: string;
+  psdBytes?: Uint8Array;
   format: ExportFormat;
 }): Promise<{ canceled: boolean; fileName?: string }> {
   if (isElectronEnv() && window.desktopBridge) {
-    return window.desktopBridge.exportImage(payload);
+    return window.desktopBridge.exportImage({
+      suggestedName: payload.suggestedName,
+      dataUrl: payload.dataUrl,
+      base64Data: payload.psdBytes ? uint8ArrayToBase64(payload.psdBytes) : undefined,
+      format: payload.format,
+    });
   }
   const ext = payload.format === 'jpeg' ? 'jpg' : payload.format;
   const baseName = payload.suggestedName.replace(/\.[^/.]+$/, '');
   const downloadName = `${baseName}.${ext}`;
-  triggerBrowserDownload(payload.dataUrl, downloadName);
+  if (payload.psdBytes) {
+    const copy = new Uint8Array(payload.psdBytes);
+    triggerBrowserDownload(new Blob([copy.buffer], { type: 'application/octet-stream' }), downloadName);
+  } else if (payload.dataUrl) {
+    triggerBrowserDownload(payload.dataUrl, downloadName);
+  }
   return {
     canceled: false,
     fileName: downloadName,

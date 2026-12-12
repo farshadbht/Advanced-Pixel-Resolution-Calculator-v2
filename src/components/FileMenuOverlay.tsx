@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import {
   Calculator,
   ChevronRight,
@@ -26,8 +26,9 @@ interface FileMenuOverlayProps {
 }
 
 const EXPORT_FORMATS: { format: ExportFormat; label: string; desc: string }[] = [
-  { format: 'png', label: 'PNG picture', desc: 'Lossless high-quality raster' },
-  { format: 'jpeg', label: 'JPEG picture', desc: 'Compressed photo format' },
+  { format: 'psd', label: 'PSD project', desc: 'Editable Photoshop document with layers' },
+  { format: 'png', label: 'PNG picture', desc: 'Lossless raster with alpha transparency' },
+  { format: 'jpeg', label: 'JPEG picture', desc: 'Compressed photo format (flattened)' },
   { format: 'webp', label: 'WEBP picture', desc: 'Modern compact web image' },
   { format: 'bmp', label: 'BMP picture', desc: 'Uncompressed Windows bitmap' },
 ];
@@ -49,13 +50,12 @@ export function FileMenuOverlay({
 
   return (
     <div
-      className="fixed inset-0 z-30"
+      className="fixed inset-0 z-50"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="absolute left-1 top-[55px] flex w-[470px] max-w-[calc(100vw-16px)] bg-white dark:bg-[#1E2229] border border-[#9DA3AE] dark:border-[#3D4552] shadow-2xl text-[#1E1E1E] dark:text-slate-100">
-        {/* Left Vertical File Menu List */}
         <div className="w-[210px] py-1.5 bg-[#F5F6F7] dark:bg-[#252A33] border-r border-[#DCDFE4] dark:border-[#343B46] flex flex-col">
           <button
             type="button"
@@ -91,10 +91,9 @@ export function FileMenuOverlay({
             className="flex items-center gap-3 px-3.5 py-2.5 text-left text-[12.5px] hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] disabled:opacity-40 cursor-pointer disabled:cursor-default"
           >
             <Save className="w-5 h-5 text-[#1979CA] dark:text-blue-400 shrink-0" />
-            <span>Save</span>
+            <span>Save (.psd)</span>
           </button>
 
-          {/* Export file with submenu */}
           <div
             className="relative"
             onMouseEnter={() => hasCanvas && setExportHover(true)}
@@ -114,7 +113,7 @@ export function FileMenuOverlay({
             </button>
 
             {exportHover && hasCanvas && (
-              <div className="absolute left-full top-0 z-40 w-60 bg-white dark:bg-[#1E2229] border border-[#9DA3AE] dark:border-[#3D4552] shadow-xl py-1">
+              <div className="absolute left-full top-0 z-50 w-64 bg-white dark:bg-[#1E2229] border border-[#9DA3AE] dark:border-[#3D4552] shadow-xl py-1">
                 <div className="px-3 py-1.5 text-[11px] font-semibold text-[#555] dark:text-slate-400 border-b border-[#E5E7EB] dark:border-[#343B46]">
                   Non-destructive export
                 </div>
@@ -179,7 +178,6 @@ export function FileMenuOverlay({
           </button>
         </div>
 
-        {/* Right Panel: Recent pictures (1 through 7) */}
         <div className="flex-1 p-3 bg-white dark:bg-[#1E2229] flex flex-col">
           <div className="pb-1.5 mb-2 border-b border-[#DCDFE4] dark:border-[#343B46] text-[12px] font-semibold text-[#1979CA] dark:text-blue-400">
             Recent pictures

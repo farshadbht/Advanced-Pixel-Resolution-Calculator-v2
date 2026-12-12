@@ -7,7 +7,11 @@ import {
 } from '../../utils/resolutionMath';
 
 interface ResolutionCalculatorModalProps {
-  onCreateCanvas: (width: number, height: number) => void;
+  onCreateCanvas: (
+    width: number,
+    height: number,
+    transparentCanvas: boolean
+  ) => void;
   onClose: () => void;
 }
 
@@ -19,6 +23,7 @@ export function ResolutionCalculatorModal({
   const [aspectRatio, setAspectRatio] = useState<string>('16:9');
   const [divisor, setDivisor] = useState<number>(64);
   const [customRatio, setCustomRatio] = useState<string>('5:4');
+  const [transparentCanvas, setTransparentCanvas] = useState<boolean>(true);
   const [calcSeed, setCalcSeed] = useState<number>(0);
 
   const result = useMemo(() => {
@@ -40,76 +45,92 @@ export function ResolutionCalculatorModal({
       onClose={onClose}
       widthClass="w-[460px]"
     >
-      <div className="space-y-3">
-        {/* Input Controls Box */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          onCreateCanvas(result.width, result.height, transparentCanvas);
+        }}
+        className="space-y-3"
+      >
         <div className="border border-[#D0D4DC] dark:border-[#3D4552] bg-white dark:bg-[#1A1E24] p-3.5 space-y-2.5">
-          <label className="block space-y-1">
-            <span className="block text-[12px] font-medium">
-              Target megapixels (MP)
-            </span>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block space-y-1">
+              <span className="block text-[12px] font-medium">
+                Target megapixels (MP)
+              </span>
+              <input
+                type="number"
+                step="0.1"
+                min="0.05"
+                max="100"
+                value={targetMp}
+                onChange={(e) => setTargetMp(e.target.value)}
+                className="w-full h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C] font-mono-tabular"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="block text-[12px] font-medium">Aspect ratio</span>
+              <select
+                value={aspectRatio}
+                onChange={(e) => setAspectRatio(e.target.value)}
+                className="w-full h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C]"
+              >
+                {CALCULATOR_ASPECT_RATIOS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="block text-[12px] font-medium">
+                Dimensions divisible by
+              </span>
+              <select
+                value={divisor}
+                onChange={(e) => setDivisor(Number(e.target.value))}
+                className="w-full h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C] font-mono-tabular"
+              >
+                {DIVISOR_OPTIONS.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span
+                className={`block text-[12px] font-medium ${
+                  aspectRatio !== 'Custom' ? 'opacity-60' : ''
+                }`}
+              >
+                Custom aspect ratio
+              </span>
+              <input
+                type="text"
+                value={customRatio}
+                disabled={aspectRatio !== 'Custom'}
+                onChange={(e) => setCustomRatio(e.target.value)}
+                placeholder="e.g. 5:4"
+                className="w-full h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C] font-mono-tabular disabled:opacity-55"
+              />
+            </label>
+          </div>
+
+          <label className="flex items-center gap-2 pt-1 cursor-pointer">
             <input
-              type="number"
-              step="0.1"
-              min="0.05"
-              max="100"
-              value={targetMp}
-              onChange={(e) => setTargetMp(e.target.value)}
-              className="w-32 h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C] font-mono-tabular"
+              type="checkbox"
+              checked={transparentCanvas}
+              onChange={(e) => setTransparentCanvas(e.target.checked)}
+              className="accent-[#1979CA]"
             />
-          </label>
-
-          <label className="block space-y-1">
-            <span className="block text-[12px] font-medium">Aspect ratio</span>
-            <select
-              value={aspectRatio}
-              onChange={(e) => setAspectRatio(e.target.value)}
-              className="w-32 h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C]"
-            >
-              {CALCULATOR_ASPECT_RATIOS.map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="block text-[12px] font-medium">
-              Dimensions divisible by
-            </span>
-            <select
-              value={divisor}
-              onChange={(e) => setDivisor(Number(e.target.value))}
-              className="w-32 h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C] font-mono-tabular"
-            >
-              {DIVISOR_OPTIONS.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span
-              className={`block text-[12px] font-medium ${
-                aspectRatio !== 'Custom' ? 'opacity-60' : ''
-              }`}
-            >
-              Custom aspect ratio
-            </span>
-            <input
-              type="text"
-              value={customRatio}
-              disabled={aspectRatio !== 'Custom'}
-              onChange={(e) => setCustomRatio(e.target.value)}
-              placeholder="e.g. 5:4"
-              className="w-32 h-7 px-2 border border-[#8E8F8F] dark:border-[#4B5563] bg-white dark:bg-[#14171C] font-mono-tabular disabled:opacity-55"
-            />
+            <span>Transparent canvas</span>
           </label>
         </div>
 
-        {/* Action Buttons Row */}
         <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
@@ -119,8 +140,7 @@ export function ResolutionCalculatorModal({
             Calculate
           </button>
           <button
-            type="button"
-            onClick={() => onCreateCanvas(result.width, result.height)}
+            type="submit"
             className="h-7 border border-[#0078D7] bg-[#E1E1E1] dark:bg-[#2F3744] hover:bg-[#CCE4F7] dark:hover:bg-[#3A475C] cursor-pointer font-medium"
           >
             Create Canvas
@@ -134,7 +154,6 @@ export function ResolutionCalculatorModal({
           </button>
         </div>
 
-        {/* Live Calculation Readout Panel */}
         <div className="border border-[#D0D4DC] dark:border-[#3D4552] bg-white dark:bg-[#1A1E24] p-4 space-y-2.5">
           <div>
             <div className="text-xl font-bold font-mono-tabular text-[#1979CA] dark:text-blue-400">
@@ -169,7 +188,7 @@ export function ResolutionCalculatorModal({
             </div>
           </div>
         </div>
-      </div>
+      </form>
     </PaintModalShell>
   );
 }

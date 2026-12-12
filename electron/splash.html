@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Advanced Pixel Resolution Calculator</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        user-select: none;
+      }
+      html, body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+        background: #ffffff;
+        color: #1e1e1e;
+      }
+      body.dark {
+        background: #1e2229;
+        color: #f1f5f9;
+      }
+      .card {
+        width: 100%;
+        height: 100%;
+        border: 1px solid #c8ced8;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+      }
+      body.dark .card {
+        border-color: #343b46;
+      }
+      .top-bar {
+        height: 6px;
+        width: 100%;
+        background: #ffb900;
+      }
+      body.dark .top-bar {
+        background: #d97706;
+      }
+      .content {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px 32px;
+        text-align: center;
+        gap: 12px;
+      }
+      .title {
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .author {
+        font-size: 14px;
+        font-weight: 500;
+        color: #4b5563;
+      }
+      body.dark .author {
+        color: #cbd5e1;
+      }
+      .progress-wrap {
+        width: 100%;
+        margin-top: 14px;
+      }
+      .track {
+        width: 100%;
+        height: 12px;
+        border: 1px solid #c5cbd3;
+        background: #eef1f5;
+        overflow: hidden;
+      }
+      body.dark .track {
+        border-color: #343b46;
+        background: #14181e;
+      }
+      .fill {
+        height: 100%;
+        width: 0%;
+        background: #1979ca;
+      }
+      body.dark .fill {
+        background: #3b82f6;
+      }
+      .meta {
+        margin-top: 8px;
+        display: flex;
+        justify-content: space-between;
+        font-size: 11.5px;
+        font-family: Consolas, monospace;
+        opacity: 0.78;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="top-bar"></div>
+      <div class="content">
+        <div class="title">Advanced Pixel Resolution Calculator</div>
+        <div class="author">Kasra Eskandari</div>
+        <div class="progress-wrap">
+          <div class="track">
+            <div class="fill" id="fill"></div>
+          </div>
+          <div class="meta">
+            <span>Loading workspace</span>
+            <span id="pct">0%</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('theme') === 'dark') {
+        document.body.classList.add('dark');
+      }
+      const fill = document.getElementById('fill');
+      const pct = document.getElementById('pct');
+      const duration = 3000;
+      const start = performance.now();
+      function tick(now) {
+        const elapsed = now - start;
+        const p = Math.min(100, (elapsed / duration) * 100);
+        fill.style.width = p + '%';
+        pct.textContent = Math.round(p) + '%';
+        if (elapsed < duration) {
+          requestAnimationFrame(tick);
+        }
+      }
+      requestAnimationFrame(tick);
+    </script>
+  </body>
+</html>
