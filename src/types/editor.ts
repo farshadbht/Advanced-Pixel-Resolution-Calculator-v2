@@ -137,6 +137,8 @@ export interface ActiveSelection {
   rotationDeg: number;
   /** Whether transparent selection (omit Color 2 background pixels) is active */
   transparent: boolean;
+  /** True when the floating selection was moved, resized, rotated, flipped, pasted, or inverted */
+  modified?: boolean;
 }
 
 export interface ResolutionPreviewState {

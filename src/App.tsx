@@ -669,6 +669,60 @@ export default function App() {
     setRevision((r) => r + 1);
   }, [activeSelection]);
 
+  const finalizeSelectionBeforeWand = useCallback(() => {
+    if (!activeSelection) return;
+    if (activeSelection.modified) {
+      commitActiveSelection();
+      return;
+    }
+    const target = layers.find((l) => l.id === activeSelection.layerId) || activeLayer;
+    if (target) {
+      const snap = selectionBackupRef.current?.find((s) => s.id === target.id);
+      if (
+        snap &&
+        snap.imageData.width === target.canvas.width &&
+        snap.imageData.height === target.canvas.height
+      ) {
+        target.canvas.getContext('2d')!.putImageData(
+          new ImageData(
+            new Uint8ClampedArray(snap.imageData.data),
+            snap.imageData.width,
+            snap.imageData.height
+          ),
+          0,
+          0
+        );
+      } else {
+        const off = document.createElement('canvas');
+        off.width = activeSelection.width;
+        off.height = activeSelection.height;
+        const imgCopy = new ImageData(
+          new Uint8ClampedArray(activeSelection.imageData.data),
+          activeSelection.width,
+          activeSelection.height
+        );
+        if (activeSelection.mask) {
+          for (let i = 0; i < activeSelection.mask.length; i++) {
+            if (activeSelection.mask[i] === 0) imgCopy.data[i * 4 + 3] = 0;
+          }
+        }
+        off.getContext('2d')!.putImageData(imgCopy, 0, 0);
+        const lctx = target.canvas.getContext('2d')!;
+        lctx.drawImage(
+          off,
+          activeSelection.x - target.x,
+          activeSelection.y - target.y,
+          activeSelection.displayWidth,
+          activeSelection.displayHeight
+        );
+      }
+    }
+    selectionBackupRef.current = null;
+    setActiveSelection(null);
+    setFreeHandRotateActive(false);
+    setRevision((r) => r + 1);
+  }, [activeSelection, commitActiveSelection, layers, activeLayer]);
+
   const commitLayerTransform = useCallback(() => {
     if (pendingLayerTransformIds.length === 0) return;
     const idSet = new Set(pendingLayerTransformIds);
@@ -1531,6 +1585,7 @@ export default function App() {
       contourPath: traceMaskContourSvgPath(invMask, w, h, 1),
       rotationDeg: 0,
       transparent: transparentSelection,
+      modified: true,
     });
     pushHistorySnapshot(layers, canvasWidth, canvasHeight, colorMode, transparentCanvas, activeLayer.id);
     setRevision((r) => r + 1);
@@ -1681,6 +1736,7 @@ export default function App() {
       ),
       rotationDeg: 0,
       transparent: transparentSelection,
+      modified: true,
     });
     setRevision((r) => r + 1);
   }, [
@@ -1949,6 +2005,7 @@ export default function App() {
           contourPath: resampled.mask
             ? traceMaskContourSvgPath(resampled.mask, targetW, targetH, 1)
             : undefined,
+          modified: true,
         });
         setRevision((r) => r + 1);
         return;
@@ -2108,6 +2165,7 @@ export default function App() {
         setActiveSelection({
           ...activeSelection,
           rotationDeg: activeSelection.rotationDeg + deg,
+          modified: true,
         });
         setRevision((r) => r + 1);
         return;
@@ -2365,6 +2423,7 @@ export default function App() {
           imageData: octx.getImageData(0, 0, off.width, off.height),
           mask: flippedMask,
           contourPath: flippedContour,
+          modified: true,
         });
         setRevision((r) => r + 1);
         return;
@@ -2727,6 +2786,7 @@ export default function App() {
                       : e.key === 'ArrowDown'
                       ? prev.y + step
                       : prev.y,
+                  modified: true,
                 }
               : null
           );
@@ -3316,6 +3376,7 @@ export default function App() {
                 onSetSelection={handleSetSelection}
                 onCommitSelection={commitActiveSelection}
                 onCancelSelection={cancelActiveSelection}
+                onFinalizeSelectionBeforeWand={finalizeSelectionBeforeWand}
                 onCreateShapeLayer={handleCreateShapeLayer}
                 onStartMoveLayers={(targetIds) => {
                   if (pendingLayerTransformIds.length === 0) {

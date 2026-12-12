@@ -77,6 +77,7 @@ interface CanvasWorkspaceProps {
   onSetSelection: (sel: ActiveSelection | null) => void;
   onCommitSelection: () => void;
   onCancelSelection: () => void;
+  onFinalizeSelectionBeforeWand: () => void;
   onCreateShapeLayer: (rect: Rect) => void;
   onStartMoveLayers: (targetIds: string[]) => void;
   onUpdateTransformLayers: (
@@ -199,6 +200,7 @@ export function CanvasWorkspace({
   onSetSelection,
   onCommitSelection,
   onCancelSelection,
+  onFinalizeSelectionBeforeWand,
   onCreateShapeLayer,
   onStartMoveLayers,
   onUpdateTransformLayers,
@@ -529,7 +531,11 @@ export function CanvasWorkspace({
     if (activeTool !== 'polygon') setPolygonPoints([]);
   }, [activeTool]);
 
-  const extractRectSelection = (rect: Rect, mask?: Uint8Array) => {
+  const extractRectSelection = (
+    rect: Rect,
+    mask?: Uint8Array,
+    preserveModified = false
+  ) => {
     if (!activeLayer) return;
     if (activeLayer.locked) {
       onShowLockedNotice(
@@ -623,6 +629,7 @@ export function CanvasWorkspace({
       contourPath,
       rotationDeg: 0,
       transparent: transparentSelection,
+      modified: preserveModified,
     });
     onLayerMutated(false);
   };
@@ -823,8 +830,8 @@ export function CanvasWorkspace({
       return;
     }
 
-    // 3. Active Selection Drag Move
-    if (activeSelection) {
+    // 3. Active Selection Drag Move (Magic Wand computes new/boolean selection on click instead)
+    if (activeSelection && activeTool !== 'wand') {
       if (
         pt.x >= activeSelection.x &&
         pt.x <= activeSelection.x + activeSelection.displayWidth &&
@@ -1068,26 +1075,182 @@ export function CanvasWorkspace({
     if (activeTool === 'wand') {
       if (!activeLayer) return;
       const localPt = canvasPointToLayerPixel(pt, activeLayer);
-      if (!localPt) return;
-      const lctx = activeLayer.canvas.getContext('2d')!;
-      const imgData = lctx.getImageData(
-        0,
-        0,
-        activeLayer.canvas.width,
-        activeLayer.canvas.height
-      );
-      const res = magicWandMask(imgData, localPt.x, localPt.y, tolerance);
-      if (res) {
-        extractRectSelection(
-          {
-            x: activeLayer.x + res.x,
-            y: activeLayer.y + res.y,
-            width: res.width,
-            height: res.height,
-          },
-          res.mask
-        );
+      if (!localPt) {
+        if (activeSelection && !e.shiftKey && !e.altKey) {
+          onFinalizeSelectionBeforeWand();
+        }
+        return;
       }
+
+      const isAdd = e.shiftKey && !e.altKey;
+      const isSubtract = e.altKey && !e.shiftKey;
+
+      // Normal click (or selection on another layer): replace prior selection with a new Magic Wand mask
+      if (
+        !activeSelection ||
+        activeSelection.layerId !== activeLayer.id ||
+        (!isAdd && !isSubtract)
+      ) {
+        if (activeSelection) {
+          onFinalizeSelectionBeforeWand();
+        }
+        const lctx = activeLayer.canvas.getContext('2d')!;
+        const imgData = lctx.getImageData(
+          0,
+          0,
+          activeLayer.canvas.width,
+          activeLayer.canvas.height
+        );
+        const res = magicWandMask(imgData, localPt.x, localPt.y, tolerance);
+        if (res) {
+          extractRectSelection(
+            {
+              x: activeLayer.x + res.x,
+              y: activeLayer.y + res.y,
+              width: res.width,
+              height: res.height,
+            },
+            res.mask
+          );
+        }
+        return;
+      }
+
+      // Add (Shift) or Subtract (Alt) mode against an active selection on the same layer
+      const lw = activeLayer.canvas.width;
+      const lh = activeLayer.canvas.height;
+      const lctx = activeLayer.canvas.getContext('2d')!;
+
+      const fullCanvas = document.createElement('canvas');
+      fullCanvas.width = lw;
+      fullCanvas.height = lh;
+      const fctx = fullCanvas.getContext('2d')!;
+      fctx.imageSmoothingEnabled = false;
+      fctx.drawImage(activeLayer.canvas, 0, 0);
+
+      const selPixelsCanvas = document.createElement('canvas');
+      selPixelsCanvas.width = activeSelection.width;
+      selPixelsCanvas.height = activeSelection.height;
+      const selImg = new ImageData(
+        new Uint8ClampedArray(activeSelection.imageData.data),
+        activeSelection.width,
+        activeSelection.height
+      );
+      if (activeSelection.mask) {
+        for (let i = 0; i < activeSelection.mask.length; i++) {
+          if (activeSelection.mask[i] === 0) selImg.data[i * 4 + 3] = 0;
+        }
+      }
+      selPixelsCanvas.getContext('2d')!.putImageData(selImg, 0, 0);
+
+      fctx.save();
+      fctx.translate(
+        activeSelection.x - activeLayer.x + activeSelection.displayWidth / 2,
+        activeSelection.y - activeLayer.y + activeSelection.displayHeight / 2
+      );
+      fctx.rotate((activeSelection.rotationDeg * Math.PI) / 180);
+      fctx.drawImage(
+        selPixelsCanvas,
+        -activeSelection.displayWidth / 2,
+        -activeSelection.displayHeight / 2,
+        activeSelection.displayWidth,
+        activeSelection.displayHeight
+      );
+      fctx.restore();
+
+      const fullImgData = fctx.getImageData(0, 0, lw, lh);
+      const wandRes = magicWandMask(fullImgData, localPt.x, localPt.y, tolerance);
+      if (!wandRes) return;
+
+      const prevMaskCanvas = document.createElement('canvas');
+      prevMaskCanvas.width = lw;
+      prevMaskCanvas.height = lh;
+      const pmctx = prevMaskCanvas.getContext('2d')!;
+      pmctx.imageSmoothingEnabled = false;
+
+      const selMaskCanvas = document.createElement('canvas');
+      selMaskCanvas.width = activeSelection.width;
+      selMaskCanvas.height = activeSelection.height;
+      const selMaskImg = new ImageData(activeSelection.width, activeSelection.height);
+      for (let i = 0; i < activeSelection.width * activeSelection.height; i++) {
+        const inside = !activeSelection.mask || activeSelection.mask[i] === 1;
+        selMaskImg.data[i * 4 + 3] = inside ? 255 : 0;
+      }
+      selMaskCanvas.getContext('2d')!.putImageData(selMaskImg, 0, 0);
+
+      pmctx.save();
+      pmctx.translate(
+        activeSelection.x - activeLayer.x + activeSelection.displayWidth / 2,
+        activeSelection.y - activeLayer.y + activeSelection.displayHeight / 2
+      );
+      pmctx.rotate((activeSelection.rotationDeg * Math.PI) / 180);
+      pmctx.drawImage(
+        selMaskCanvas,
+        -activeSelection.displayWidth / 2,
+        -activeSelection.displayHeight / 2,
+        activeSelection.displayWidth,
+        activeSelection.displayHeight
+      );
+      pmctx.restore();
+
+      const prevMaskData = pmctx.getImageData(0, 0, lw, lh).data;
+      const combinedMask = new Uint8Array(lw * lh);
+      let minX = lw;
+      let minY = lh;
+      let maxX = -1;
+      let maxY = -1;
+
+      for (let y = 0; y < lh; y++) {
+        for (let x = 0; x < lw; x++) {
+          const idx = y * lw + x;
+          const inPrev = prevMaskData[idx * 4 + 3] >= 128;
+          const inWand =
+            x >= wandRes.x &&
+            x < wandRes.x + wandRes.width &&
+            y >= wandRes.y &&
+            y < wandRes.y + wandRes.height &&
+            wandRes.mask[(y - wandRes.y) * wandRes.width + (x - wandRes.x)] === 1;
+
+          const keep = isAdd ? inPrev || inWand : inPrev && !inWand;
+          if (keep) {
+            combinedMask[idx] = 1;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      if (maxX < minX || maxY < minY) {
+        if (activeSelection.modified) {
+          onCommitSelection();
+        } else {
+          onCancelSelection();
+        }
+        return;
+      }
+
+      lctx.putImageData(fullImgData, 0, 0);
+      const cw = maxX - minX + 1;
+      const ch = maxY - minY + 1;
+      const croppedMask = new Uint8Array(cw * ch);
+      for (let y = 0; y < ch; y++) {
+        for (let x = 0; x < cw; x++) {
+          croppedMask[y * cw + x] = combinedMask[(minY + y) * lw + (minX + x)];
+        }
+      }
+
+      extractRectSelection(
+        {
+          x: activeLayer.x + minX,
+          y: activeLayer.y + minY,
+          width: cw,
+          height: ch,
+        },
+        croppedMask,
+        Boolean(activeSelection.modified)
+      );
     }
   };
 
@@ -1182,7 +1345,7 @@ export function CanvasWorkspace({
         setLiveAngleReadout({ deg: snapped, fine: e.shiftKey });
 
         if (r.kind === 'selection' && activeSelection) {
-          onSetSelection({ ...activeSelection, rotationDeg: snapped });
+          onSetSelection({ ...activeSelection, rotationDeg: snapped, modified: true });
         } else if (r.kind === 'layers' && r.origLayers) {
           const radDelta = ((snapped - r.origRotation) * Math.PI) / 180;
           const cos = Math.cos(radDelta);
@@ -1300,6 +1463,7 @@ export function CanvasWorkspace({
             y: rny,
             displayWidth: rnw,
             displayHeight: rnh,
+            modified: true,
           });
         } else if (rh.kind === 'layers' && rh.origLayers) {
           const sx = rnw / Math.max(1, rh.origBox.width);
@@ -1340,6 +1504,7 @@ export function CanvasWorkspace({
             ...activeSelection,
             x: dm.origX + dx,
             y: dm.origY + dy,
+            modified: true,
           });
         } else if (dm.kind === 'layers' && dm.origLayers) {
           const targets = collectSnapTargets(
