@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActiveSelection,
   ActiveTool,
@@ -23,6 +23,13 @@ import {
 import { renderBrushStrokeSegment } from '../utils/brushEngine';
 import { renderShapeToCanvas } from '../utils/shapesCatalog';
 import { compositeLayersToCanvas, traceMaskContourSvgPath } from '../utils/contourAndPsd';
+import {
+  collectSnapTargets,
+  SnapGuidesState,
+  snapMoveRect,
+  snapPointToTargets,
+  snapResizeEdges,
+} from '../utils/snapGuides';
 
 export interface TextInputState {
   x: number;
@@ -87,7 +94,7 @@ interface CanvasWorkspaceProps {
   onUpdateResolutionPreview: (next: ResolutionPreviewState | null) => void;
   onCommitResolutionPreview: () => void;
   onPickColor: (hex: string, slot: 1 | 2) => void;
-  onZoomStep: (delta: number) => void;
+  onSetZoom: (nextZoom: number) => void;
   onExitFreeHandRotate: () => void;
   onDropFiles: (files: FileList) => void;
 }
@@ -163,7 +170,7 @@ export function CanvasWorkspace({
   onUpdateResolutionPreview,
   onCommitResolutionPreview,
   onPickColor,
-  onZoomStep,
+  onSetZoom,
   onExitFreeHandRotate,
   onDropFiles,
 }: CanvasWorkspaceProps) {
@@ -175,11 +182,48 @@ export function CanvasWorkspace({
 
   const [isDragOver, setIsDragOver] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
+  const [isZoomOutModifier, setIsZoomOutModifier] = useState(false);
+  const [snapGuides, setSnapGuides] = useState<SnapGuidesState>({ x: [], y: [] });
+
   const panDragRef = useRef<{
     startClientX: number;
     startClientY: number;
     startScrollLeft: number;
     startScrollTop: number;
+  } | null>(null);
+
+  // Cursor-anchored Magnifier scrub & click zoom refs
+  const magnifierDragRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    startZoom: number;
+    anchorCanvasX: number;
+    anchorCanvasY: number;
+    viewX: number;
+    viewY: number;
+    padLeft: number;
+    padTop: number;
+    moved: boolean;
+    altOrShift: boolean;
+    isRightClick: boolean;
+  } | null>(null);
+
+  const pendingZoomAnchorRef = useRef<{
+    anchorCanvasX: number;
+    anchorCanvasY: number;
+    viewX: number;
+    viewY: number;
+    padLeft: number;
+    padTop: number;
+  } | null>(null);
+
+  // Live text box drag state
+  const textDragRef = useRef<{
+    startPt: Point;
+    origX: number;
+    origY: number;
+    width: number;
+    height: number;
   } | null>(null);
 
   // Drawing / stroke state
@@ -203,6 +247,8 @@ export function CanvasWorkspace({
     startPt: Point;
     origX: number;
     origY: number;
+    origBoxW?: number;
+    origBoxH?: number;
     origLayers?: { id: string; x: number; y: number }[];
   } | null>(null);
 
@@ -288,6 +334,41 @@ export function CanvasWorkspace({
       textareaRef.current.focus();
     }
   }, [textInputState?.editingLayerId, Boolean(textInputState)]);
+
+  // Keep cursor-anchored zoom pinned under cursor synchronously after zoom updates
+  useLayoutEffect(() => {
+    const anchor = pendingZoomAnchorRef.current;
+    const sc = scrollContainerRef.current;
+    if (!anchor || !sc) return;
+    sc.scrollLeft = Math.max(0, anchor.padLeft + anchor.anchorCanvasX * zoom - anchor.viewX);
+    sc.scrollTop = Math.max(0, anchor.padTop + anchor.anchorCanvasY * zoom - anchor.viewY);
+    pendingZoomAnchorRef.current = null;
+  }, [zoom]);
+
+  // Track modifier keys for Magnifier cursor feedback & Alt snap bypass
+  useEffect(() => {
+    const onModKey = (e: KeyboardEvent) => {
+      setIsZoomOutModifier(e.altKey || e.shiftKey);
+      if (
+        e.altKey &&
+        (dragMoveRef.current ||
+          resizeHandleRef.current ||
+          shapeStartRef.current ||
+          textDragRef.current)
+      ) {
+        setSnapGuides({ x: [], y: [] });
+      }
+    };
+    const onBlur = () => setIsZoomOutModifier(false);
+    window.addEventListener('keydown', onModKey);
+    window.addEventListener('keyup', onModKey);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onModKey);
+      window.removeEventListener('keyup', onModKey);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
 
   // Helper: convert mouse event to canvas pixel coords
   const eventToCanvasPoint = (e: React.MouseEvent | MouseEvent, clamp = true): Point => {
@@ -720,6 +801,8 @@ export function CanvasWorkspace({
           startPt: pt,
           origX: layerTransformBox.x,
           origY: layerTransformBox.y,
+          origBoxW: layerTransformBox.width,
+          origBoxH: layerTransformBox.height,
           origLayers: layerTransformBox.targets.map((l) => ({
             id: l.id,
             x: l.x,
@@ -749,15 +832,21 @@ export function CanvasWorkspace({
       onStartMoveLayers(ids);
       let minX = Infinity;
       let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
       for (const t of targets) {
         minX = Math.min(minX, t.x);
         minY = Math.min(minY, t.y);
+        maxX = Math.max(maxX, t.x + t.width);
+        maxY = Math.max(maxY, t.y + t.height);
       }
       dragMoveRef.current = {
         kind: 'layers',
         startPt: pt,
         origX: minX,
         origY: minY,
+        origBoxW: Math.max(1, maxX - minX),
+        origBoxH: Math.max(1, maxY - minY),
         origLayers: targets.map((l) => ({
           id: l.id,
           x: l.x,
@@ -830,7 +919,26 @@ export function CanvasWorkspace({
     }
 
     if (activeTool === 'magnifier') {
-      onZoomStep(e.button === 2 ? -0.25 : 0.25);
+      const sc = scrollContainerRef.current;
+      const el = displayCanvasRef.current;
+      if (sc && el) {
+        const scRect = sc.getBoundingClientRect();
+        const cRect = el.getBoundingClientRect();
+        magnifierDragRef.current = {
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startZoom: zoom,
+          anchorCanvasX: (e.clientX - cRect.left) / zoom,
+          anchorCanvasY: (e.clientY - cRect.top) / zoom,
+          viewX: e.clientX - scRect.left,
+          viewY: e.clientY - scRect.top,
+          padLeft: cRect.left - scRect.left + sc.scrollLeft,
+          padTop: cRect.top - scRect.top + sc.scrollTop,
+          moved: false,
+          altOrShift: e.altKey || e.shiftKey,
+          isRightClick: e.button === 2,
+        };
+      }
       return;
     }
 
@@ -848,8 +956,17 @@ export function CanvasWorkspace({
     }
 
     if (activeTool === 'shape') {
-      shapeStartRef.current = pt;
-      setDraftShapeRect({ x: pt.x, y: pt.y, width: 1, height: 1 });
+      const threshold = 7 / Math.max(0.25, zoom);
+      const targets = collectSnapTargets(canvasWidth, canvasHeight, layers, []);
+      const snappedStart = snapPointToTargets(pt, targets, threshold, e.altKey);
+      shapeStartRef.current = snappedStart.point;
+      setSnapGuides(snappedStart.guides);
+      setDraftShapeRect({
+        x: snappedStart.point.x,
+        y: snappedStart.point.y,
+        width: 1,
+        height: 1,
+      });
       return;
     }
 
@@ -928,6 +1045,36 @@ export function CanvasWorkspace({
   // Global mousemove & mouseup handlers
   useEffect(() => {
     const onWinMouseMove = (e: MouseEvent) => {
+      // 0a. Magnifier scrub zoom (drag up = zoom in, drag down = zoom out) anchored to cursor
+      if (magnifierDragRef.current) {
+        const m = magnifierDragRef.current;
+        if (
+          !m.moved &&
+          Math.hypot(e.clientX - m.startClientX, e.clientY - m.startClientY) >= 4
+        ) {
+          m.moved = true;
+        }
+        if (m.moved) {
+          const deltaY = m.startClientY - e.clientY;
+          const nextZoom = Math.max(
+            0.25,
+            Math.min(8, +(m.startZoom * Math.exp(deltaY * 0.008)).toFixed(3))
+          );
+          if (Math.abs(nextZoom - zoom) >= 0.001) {
+            pendingZoomAnchorRef.current = {
+              anchorCanvasX: m.anchorCanvasX,
+              anchorCanvasY: m.anchorCanvasY,
+              viewX: m.viewX,
+              viewY: m.viewY,
+              padLeft: m.padLeft,
+              padTop: m.padTop,
+            };
+            onSetZoom(nextZoom);
+          }
+        }
+        return;
+      }
+
       // 0. Pan / Hand viewport drag
       if (panDragRef.current && scrollContainerRef.current) {
         const p = panDragRef.current;
@@ -942,6 +1089,39 @@ export function CanvasWorkspace({
       if (!el) return;
       const rawPt = eventToCanvasPoint(e, false);
       const pt = eventToCanvasPoint(e, true);
+      const snapThreshold = 7 / Math.max(0.25, zoom);
+      const snapDisabled = e.altKey;
+
+      // 0b. Live Text Box Drag Repositioning with Edge Snapping
+      if (textDragRef.current && textInputState) {
+        const td = textDragRef.current;
+        const dx = rawPt.x - td.startPt.x;
+        const dy = rawPt.y - td.startPt.y;
+        const targets = collectSnapTargets(
+          canvasWidth,
+          canvasHeight,
+          layers,
+          textInputState.editingLayerId ? [textInputState.editingLayerId] : []
+        );
+        const { rect, guides } = snapMoveRect(
+          {
+            x: Math.round(td.origX + dx),
+            y: Math.round(td.origY + dy),
+            width: td.width,
+            height: td.height,
+          },
+          targets,
+          snapThreshold,
+          snapDisabled
+        );
+        setSnapGuides(guides);
+        onChangeTextInputState({
+          ...textInputState,
+          x: rect.x,
+          y: rect.y,
+        });
+        return;
+      }
 
       // 1. Rotating
       if (rotatingRef.current) {
@@ -983,7 +1163,7 @@ export function CanvasWorkspace({
         return;
       }
 
-      // 2. Resizing via 8 handles
+      // 2. Resizing via 8 handles (with edge snapping for layer boxes)
       if (resizeHandleRef.current) {
         const rh = resizeHandleRef.current;
         const dxScreen = (e.clientX - rh.startClientX) / zoom;
@@ -1027,10 +1207,42 @@ export function CanvasWorkspace({
           }
         }
 
-        const rnx = Math.round(nx);
-        const rny = Math.round(ny);
-        const rnw = Math.max(4, Math.round(nw));
-        const rnh = Math.max(4, Math.round(nh));
+        let finalRect: Rect = {
+          x: Math.round(nx),
+          y: Math.round(ny),
+          width: Math.max(4, Math.round(nw)),
+          height: Math.max(4, Math.round(nh)),
+        };
+
+        if (
+          rh.kind === 'layers' &&
+          rh.origLayers &&
+          Math.abs(rh.rotationDeg % 360) < 0.01 &&
+          !e.shiftKey
+        ) {
+          const targets = collectSnapTargets(
+            canvasWidth,
+            canvasHeight,
+            layers,
+            rh.origLayers.map((o) => o.id)
+          );
+          const snapped = snapResizeEdges(
+            { x: nx, y: ny, width: nw, height: nh },
+            rh.dir,
+            targets,
+            snapThreshold,
+            snapDisabled
+          );
+          finalRect = snapped.rect;
+          setSnapGuides(snapped.guides);
+        } else {
+          setSnapGuides({ x: [], y: [] });
+        }
+
+        const rnx = finalRect.x;
+        const rny = finalRect.y;
+        const rnw = finalRect.width;
+        const rnh = finalRect.height;
 
         if (rh.kind === 'selection' && activeSelection) {
           onSetSelection({
@@ -1062,7 +1274,7 @@ export function CanvasWorkspace({
         return;
       }
 
-      // 3. Drag Move (preview, selection, or layers)
+      // 3. Drag Move (preview, selection, or layers with edge snapping)
       if (dragMoveRef.current) {
         const dm = dragMoveRef.current;
         const dx = rawPt.x - dm.startPt.x;
@@ -1081,12 +1293,32 @@ export function CanvasWorkspace({
             y: dm.origY + dy,
           });
         } else if (dm.kind === 'layers' && dm.origLayers) {
+          const targets = collectSnapTargets(
+            canvasWidth,
+            canvasHeight,
+            layers,
+            dm.origLayers.map((o) => o.id)
+          );
+          const { rect: snappedRect, guides } = snapMoveRect(
+            {
+              x: Math.round(dm.origX + dx),
+              y: Math.round(dm.origY + dy),
+              width: dm.origBoxW ?? 1,
+              height: dm.origBoxH ?? 1,
+            },
+            targets,
+            snapThreshold,
+            snapDisabled
+          );
+          setSnapGuides(guides);
+          const snappedDx = snappedRect.x - dm.origX;
+          const snappedDy = snappedRect.y - dm.origY;
           const origMap = new Map(dm.origLayers.map((o) => [o.id, o]));
           onUpdateTransformLayers(
             (layer) => {
               const orig = origMap.get(layer.id);
               if (!orig) return layer;
-              return { ...layer, x: orig.x + dx, y: orig.y + dy };
+              return { ...layer, x: orig.x + snappedDx, y: orig.y + snappedDy };
             },
             dm.origLayers.map((o) => o.id)
           );
@@ -1108,12 +1340,30 @@ export function CanvasWorkspace({
         return;
       }
 
-      // 5. Shape drag drafting
+      // 5. Shape drag drafting (with edge & canvas boundary snapping)
       if (shapeStartRef.current) {
         const sx = shapeStartRef.current.x;
         const sy = shapeStartRef.current.y;
-        let dx = pt.x - sx;
-        let dy = pt.y - sy;
+        const shapePt = {
+          x: Math.max(0, Math.min(canvasWidth, rawPt.x)),
+          y: Math.max(0, Math.min(canvasHeight, rawPt.y)),
+        };
+        const targets = collectSnapTargets(canvasWidth, canvasHeight, layers, []);
+        let targetPt = shapePt;
+        if (!e.shiftKey) {
+          const snappedEnd = snapPointToTargets(
+            shapePt,
+            targets,
+            snapThreshold,
+            snapDisabled
+          );
+          targetPt = snappedEnd.point;
+          setSnapGuides(snappedEnd.guides);
+        } else {
+          setSnapGuides({ x: [], y: [] });
+        }
+        let dx = targetPt.x - sx;
+        let dy = targetPt.y - sy;
         if (e.shiftKey) {
           const side = Math.max(Math.abs(dx), Math.abs(dy));
           dx = dx >= 0 ? side : -side;
@@ -1149,10 +1399,37 @@ export function CanvasWorkspace({
       }
     };
 
-    const onWinMouseUp = () => {
+    const onWinMouseUp = (e: MouseEvent) => {
+      if (magnifierDragRef.current) {
+        const m = magnifierDragRef.current;
+        magnifierDragRef.current = null;
+        if (!m.moved) {
+          const zoomOut =
+            e.altKey || e.shiftKey || m.altOrShift || m.isRightClick || e.button === 2;
+          const step = zoomOut ? -0.25 : 0.25;
+          const nextZoom = Math.max(0.25, Math.min(8, +(m.startZoom + step).toFixed(2)));
+          if (Math.abs(nextZoom - zoom) >= 0.001) {
+            pendingZoomAnchorRef.current = {
+              anchorCanvasX: m.anchorCanvasX,
+              anchorCanvasY: m.anchorCanvasY,
+              viewX: m.viewX,
+              viewY: m.viewY,
+              padLeft: m.padLeft,
+              padTop: m.padTop,
+            };
+            onSetZoom(nextZoom);
+          }
+        }
+        return;
+      }
       if (panDragRef.current) {
         panDragRef.current = null;
         setIsPanning(false);
+        return;
+      }
+      if (textDragRef.current) {
+        textDragRef.current = null;
+        setSnapGuides({ x: [], y: [] });
         return;
       }
       if (rotatingRef.current) {
@@ -1162,10 +1439,12 @@ export function CanvasWorkspace({
       }
       if (resizeHandleRef.current) {
         resizeHandleRef.current = null;
+        setSnapGuides({ x: [], y: [] });
         return;
       }
       if (dragMoveRef.current) {
         dragMoveRef.current = null;
+        setSnapGuides({ x: [], y: [] });
         return;
       }
       if (isDrawing) {
@@ -1177,6 +1456,7 @@ export function CanvasWorkspace({
       }
       if (shapeStartRef.current) {
         shapeStartRef.current = null;
+        setSnapGuides({ x: [], y: [] });
         const box = draftShapeRect;
         setDraftShapeRect(null);
         if (box && box.width >= 6 && box.height >= 6) {
@@ -1257,7 +1537,9 @@ export function CanvasWorkspace({
       : activeTool === 'eyedropper'
       ? 'cursor-copy'
       : activeTool === 'magnifier'
-      ? 'cursor-zoom-in'
+      ? isZoomOutModifier
+        ? 'cursor-zoom-out'
+        : 'cursor-zoom-in'
       : activeTool === 'text'
       ? 'cursor-text'
       : 'cursor-crosshair';
@@ -1750,6 +2032,32 @@ export function CanvasWorkspace({
                 />
               </g>
             )}
+
+            {/* Magnetic Edge & Canvas Boundary Snap Guides */}
+            {snapGuides.x.map((gx, idx) => (
+              <line
+                key={`snap-x-${gx}-${idx}`}
+                x1={gx * zoom}
+                y1={-12}
+                x2={gx * zoom}
+                y2={canvasHeight * zoom + 12}
+                stroke="#3B82F6"
+                strokeWidth={1.25}
+                strokeDasharray="4 3"
+              />
+            ))}
+            {snapGuides.y.map((gy, idx) => (
+              <line
+                key={`snap-y-${gy}-${idx}`}
+                x1={-12}
+                y1={gy * zoom}
+                x2={canvasWidth * zoom + 12}
+                y2={gy * zoom}
+                stroke="#3B82F6"
+                strokeWidth={1.25}
+                strokeDasharray="4 3"
+              />
+            ))}
           </svg>
 
           {/* Inline Text Tool Box (Stays active while changing Font/Style/Color in Text ribbon) */}
@@ -1763,6 +2071,45 @@ export function CanvasWorkspace({
               }}
               className="absolute z-20 flex flex-col items-start"
             >
+              <div
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  if (e.button !== 0) return;
+                  const pt = eventToCanvasPoint(e, false);
+                  const boxW = textareaRef.current
+                    ? Math.max(20, Math.round(textareaRef.current.offsetWidth / zoom))
+                    : 180;
+                  const boxH = textareaRef.current
+                    ? Math.max(20, Math.round(textareaRef.current.offsetHeight / zoom))
+                    : 46;
+                  textDragRef.current = {
+                    startPt: pt,
+                    origX: textInputState.x,
+                    origY: textInputState.y,
+                    width: boxW,
+                    height: boxH,
+                  };
+                }}
+                title="Drag to move text box (hold Alt to disable snapping)"
+                className="w-full px-1.5 py-0.5 bg-[#1979CA] text-white text-[10px] font-medium flex items-center justify-between gap-2 cursor-move select-none shadow-sm"
+              >
+                <span className="flex items-center gap-1">
+                  <svg
+                    viewBox="0 0 12 6"
+                    className="w-3 h-1.5 fill-current opacity-90"
+                    aria-hidden="true"
+                  >
+                    <circle cx="2" cy="1.5" r="0.9" />
+                    <circle cx="6" cy="1.5" r="0.9" />
+                    <circle cx="10" cy="1.5" r="0.9" />
+                    <circle cx="2" cy="4.5" r="0.9" />
+                    <circle cx="6" cy="4.5" r="0.9" />
+                    <circle cx="10" cy="4.5" r="0.9" />
+                  </svg>
+                  Text Box
+                </span>
+                <span className="opacity-80 text-[9.5px]">Alt: free move</span>
+              </div>
               <textarea
                 ref={textareaRef}
                 autoFocus

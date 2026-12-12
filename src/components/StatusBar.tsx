@@ -72,8 +72,8 @@ export function StatusBar({
         <input
           type="range"
           min={25}
-          max={400}
-          step={25}
+          max={800}
+          step={1}
           disabled={!hasCanvas}
           value={Math.round(zoom * 100)}
           onChange={(e) => onZoomChange(Number(e.target.value) / 100)}

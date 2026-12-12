@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ChevronDown,
+  ClipboardPaste,
+  Copy,
+  CopyPlus,
   Eye,
   EyeOff,
+  GripVertical,
   Lock,
-  Minus,
   Plus,
-  Settings,
+  Trash2,
   Unlock,
 } from 'lucide-react';
 import { BlendMode, EditorLayer } from '../types/editor';
@@ -23,6 +25,7 @@ interface LayersPopoverProps {
   onRenameLayer: (id: string, name: string) => void;
   onChangeBlendMode: (id: string, blendMode: BlendMode) => void;
   onChangeOpacity: (id: string, opacity: number) => void;
+  onReorderLayer: (fromLayerId: string, toBottomIndex: number) => void;
   onNewLayer: () => void;
   onDeleteLayer: () => void;
   onDuplicateLayer: () => void;
@@ -52,7 +55,10 @@ function LayerThumbnail({ layer, revision }: { layer: EditorLayer; revision: num
     if (!c) return;
     const ctx = c.getContext('2d')!;
     ctx.clearRect(0, 0, c.width, c.height);
-    const scale = Math.min(c.width / Math.max(1, layer.canvas.width), c.height / Math.max(1, layer.canvas.height));
+    const scale = Math.min(
+      c.width / Math.max(1, layer.canvas.width),
+      c.height / Math.max(1, layer.canvas.height)
+    );
     const dw = Math.max(1, layer.canvas.width * scale);
     const dh = Math.max(1, layer.canvas.height * scale);
     ctx.drawImage(layer.canvas, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
@@ -68,6 +74,44 @@ function LayerThumbnail({ layer, revision }: { layer: EditorLayer; revision: num
   );
 }
 
+function MergeSelectedIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      className="w-3.5 h-3.5"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2" y="2" width="7" height="7" rx="1" />
+      <rect x="7" y="7" width="7" height="7" rx="1" />
+      <path d="M5 11.5h2M11 4.5v2" />
+    </svg>
+  );
+}
+
+function MergeVisibleIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      className="w-3.5 h-3.5"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2 5.5L8 2.5l6 3-6 3-6-3z" />
+      <path d="M2 8.5l6 3 6-3" />
+      <path d="M8 10.5v3.5m0 0l-1.8-1.6M8 14l1.8-1.6" />
+    </svg>
+  );
+}
+
 export function LayersPopover({
   layers,
   activeLayerId,
@@ -80,6 +124,7 @@ export function LayersPopover({
   onRenameLayer,
   onChangeBlendMode,
   onChangeOpacity,
+  onReorderLayer,
   onNewLayer,
   onDeleteLayer,
   onDuplicateLayer,
@@ -90,38 +135,125 @@ export function LayersPopover({
 }: LayersPopoverProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
-  const [gearOpen, setGearOpen] = useState(false);
+  const [draggedLayerId, setDraggedLayerId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    dispIdx: number;
+    position: 'above' | 'below';
+  } | null>(null);
 
   const activeLayer =
     layers.find((l) => l.id === activeLayerId) || layers[layers.length - 1];
 
-  // Photoshop order: top-most layer at top, base Canvas layer at bottom
+  // Photoshop order: top-most layer at top, lowest layer at bottom
   const displayLayers = [...layers].reverse();
 
+  const handleRowDrop = (e: React.DragEvent, fallbackDispIdx: number) => {
+    e.preventDefault();
+    const sourceId = draggedLayerId || e.dataTransfer.getData('text/plain');
+    if (!sourceId) {
+      setDraggedLayerId(null);
+      setDropTarget(null);
+      return;
+    }
+
+    const activeDrop = dropTarget || { dispIdx: fallbackDispIdx, position: 'above' as const };
+    const dispInsertSlot =
+      activeDrop.position === 'above' ? activeDrop.dispIdx : activeDrop.dispIdx + 1;
+    const draggedDispIdx = displayLayers.findIndex((l) => l.id === sourceId);
+
+    if (draggedDispIdx >= 0) {
+      const adjustedDispSlot =
+        draggedDispIdx < dispInsertSlot ? dispInsertSlot - 1 : dispInsertSlot;
+      if (adjustedDispSlot !== draggedDispIdx) {
+        const targetBottomIndex = layers.length - 1 - adjustedDispSlot;
+        onReorderLayer(sourceId, targetBottomIndex);
+      }
+    }
+
+    setDraggedLayerId(null);
+    setDropTarget(null);
+  };
+
   return (
-    <div className="w-[270px] bg-[#2D3139] text-slate-100 border border-[#454C58] shadow-2xl select-none">
+    <div className="w-[276px] bg-[#2D3139] text-slate-100 border border-[#454C58] shadow-2xl select-none">
       {/* Header */}
       <div className="px-3 py-1.5 bg-[#23272E] border-b border-[#404652] flex items-center justify-between text-[11.5px] font-semibold">
         <span>Layers ({layers.length})</span>
         <span className="text-[10.5px] font-mono-tabular text-slate-400">
           {layers.filter((l) => l.checked).length > 0
             ? `${layers.filter((l) => l.checked).length} selected`
-            : 'Single'}
+            : 'Drag to reorder'}
         </span>
       </div>
 
-      {/* Layer Stack List */}
-      <div className="max-h-[260px] overflow-y-auto divide-y divide-[#3B404B] bg-[#343942]">
-        {displayLayers.map((layer) => {
+      {/* Layer Stack List (Drag-to-reorder across all layers) */}
+      <div
+        className="max-h-[260px] overflow-y-auto divide-y divide-[#3B404B] bg-[#343942]"
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDropTarget(null);
+          }
+        }}
+      >
+        {displayLayers.map((layer, dispIdx) => {
           const isActive = layer.id === activeLayerId;
+          const isBeingDragged = draggedLayerId === layer.id;
+          const showTopBar =
+            dropTarget &&
+            dropTarget.dispIdx === dispIdx &&
+            dropTarget.position === 'above' &&
+            !isBeingDragged;
+          const showBottomBar =
+            dropTarget &&
+            dropTarget.dispIdx === dispIdx &&
+            dropTarget.position === 'below' &&
+            !isBeingDragged;
+
           return (
             <div
               key={layer.id}
+              draggable={editingId !== layer.id}
+              onDragStart={(e) => {
+                setDraggedLayerId(layer.id);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', layer.id);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                const rect = e.currentTarget.getBoundingClientRect();
+                const position =
+                  e.clientY - rect.top < rect.height / 2 ? 'above' : 'below';
+                setDropTarget({ dispIdx, position });
+              }}
+              onDrop={(e) => handleRowDrop(e, dispIdx)}
+              onDragEnd={() => {
+                setDraggedLayerId(null);
+                setDropTarget(null);
+              }}
               onClick={() => onSelectLayer(layer.id)}
-              className={`flex items-center gap-1.5 px-2 py-1.5 cursor-pointer transition-colors ${
+              className={`relative flex items-center gap-1.5 px-1.5 py-1.5 cursor-pointer transition-colors ${
                 isActive ? 'bg-[#465A76]' : 'hover:bg-[#3E444F]'
-              }`}
+              } ${isBeingDragged ? 'opacity-45' : ''}`}
             >
+              {showTopBar && (
+                <div className="pointer-events-none absolute top-0 left-0 right-0 h-0.5 bg-[#60A5FA] z-20">
+                  <span className="absolute -left-0.5 -top-1 w-2 h-2 rounded-full bg-[#60A5FA]" />
+                </div>
+              )}
+              {showBottomBar && (
+                <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-0.5 bg-[#60A5FA] z-20">
+                  <span className="absolute -left-0.5 -top-1 w-2 h-2 rounded-full bg-[#60A5FA]" />
+                </div>
+              )}
+
+              <span
+                title="Drag to reorder layer"
+                className="text-slate-400 hover:text-slate-200 cursor-grab active:cursor-grabbing shrink-0"
+              >
+                <GripVertical className="w-3.5 h-3.5" />
+              </span>
+
               <input
                 type="checkbox"
                 checked={layer.checked}
@@ -250,114 +382,85 @@ export function LayersPopover({
         </div>
       )}
 
-      {/* Bottom Action Bar (+, -, Gear menu) */}
-      <div className="relative flex items-center justify-between px-2 py-1.5 bg-[#1E2228] border-t border-[#404652]">
+      {/* Bottom Icon-Only Action Bar (No Gear Dropdown) */}
+      <div className="flex items-center justify-between px-2 py-1.5 bg-[#1E2228] border-t border-[#404652]">
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={onNewLayer}
             title="New layer"
-            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] cursor-pointer"
+            aria-label="New layer"
+            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] text-slate-100 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
+
           <button
             type="button"
             onClick={onDeleteLayer}
             disabled={layers.length <= 1}
-            title="Delete active layer"
-            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] disabled:opacity-40 cursor-pointer disabled:cursor-default"
+            title="Delete layer"
+            aria-label="Delete layer"
+            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#4B2328] text-red-400 hover:text-red-300 disabled:opacity-40 cursor-pointer disabled:cursor-default"
           >
-            <Minus className="w-3.5 h-3.5" />
+            <Trash2 className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setGearOpen((v) => !v)}
-          className="flex items-center gap-1 px-2 h-6 border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] cursor-pointer"
-        >
-          <Settings className="w-3.5 h-3.5" />
-          <ChevronDown className="w-3 h-3" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onDuplicateLayer}
+            title="Duplicate layer"
+            aria-label="Duplicate layer"
+            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] text-slate-200 cursor-pointer"
+          >
+            <CopyPlus className="w-3.5 h-3.5" />
+          </button>
 
-        {gearOpen && (
-          <div className="absolute right-1 top-full mt-1 z-50 w-44 bg-white dark:bg-[#1E2229] text-[#1E1E1E] dark:text-slate-100 border border-[#9DA3AE] dark:border-[#3D4552] shadow-xl py-1 text-[12px]">
-            <button
-              type="button"
-              onClick={() => {
-                setGearOpen(false);
-                onNewLayer();
-              }}
-              className="w-full px-3 py-1.5 text-left hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] cursor-pointer"
-            >
-              New layer
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setGearOpen(false);
-                onDuplicateLayer();
-              }}
-              className="w-full px-3 py-1.5 text-left hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] cursor-pointer"
-            >
-              Duplicate layer
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setGearOpen(false);
-                onCopyLayer();
-              }}
-              className="w-full px-3 py-1.5 text-left hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] cursor-pointer"
-            >
-              Copy layer
-            </button>
-            <button
-              type="button"
-              disabled={!hasCopiedLayer}
-              onClick={() => {
-                setGearOpen(false);
-                onPasteLayer();
-              }}
-              className="w-full px-3 py-1.5 text-left hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] disabled:opacity-40 cursor-pointer"
-            >
-              Paste Layer
-            </button>
-            <div className="my-1 border-t border-[#E5E7EB] dark:border-[#343B46]" />
-            <button
-              type="button"
-              onClick={() => {
-                setGearOpen(false);
-                onMergeSelected();
-              }}
-              className="w-full px-3 py-1.5 text-left hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] cursor-pointer"
-            >
-              Merge Selected
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setGearOpen(false);
-                onMergeVisible();
-              }}
-              className="w-full px-3 py-1.5 text-left hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] cursor-pointer"
-            >
-              Merge Visible
-            </button>
-            <button
-              type="button"
-              disabled={layers.length <= 1}
-              onClick={() => {
-                setGearOpen(false);
-                onDeleteLayer();
-              }}
-              className="w-full px-3 py-1.5 text-left text-red-600 dark:text-red-400 hover:bg-[#E5F1FB] dark:hover:bg-[#323A46] disabled:opacity-40 cursor-pointer"
-            >
-              Delete Layer
-            </button>
-          </div>
-        )}
+          <button
+            type="button"
+            onClick={onCopyLayer}
+            title="Copy layer"
+            aria-label="Copy layer"
+            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] text-slate-200 cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onPasteLayer}
+            disabled={!hasCopiedLayer}
+            title="Paste layer"
+            aria-label="Paste layer"
+            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-default"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onMergeSelected}
+            disabled={layers.length < 2}
+            title="Merge selected layers"
+            aria-label="Merge selected layers"
+            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-default"
+          >
+            <MergeSelectedIcon />
+          </button>
+
+          <button
+            type="button"
+            onClick={onMergeVisible}
+            disabled={layers.filter((l) => l.visible).length < 2}
+            title="Merge visible layers"
+            aria-label="Merge visible layers"
+            className="w-7 h-6 flex items-center justify-center border border-[#454C58] bg-[#2B303A] hover:bg-[#3A414E] text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-default"
+          >
+            <MergeVisibleIcon />
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -1030,6 +1030,27 @@ export default function App() {
     setRevision((r) => r + 1);
   };
 
+  const handleReorderLayer = (fromLayerId: string, toBottomIndex: number) => {
+    const fromIdx = layers.findIndex((l) => l.id === fromLayerId);
+    if (fromIdx < 0) return;
+    const movedLayer = layers[fromIdx];
+    const remaining = layers.filter((l) => l.id !== fromLayerId);
+    const clampedIndex = Math.max(0, Math.min(remaining.length, toBottomIndex));
+    if (clampedIndex === fromIdx) return;
+    remaining.splice(clampedIndex, 0, movedLayer);
+    setLayers(remaining);
+    setIsDirty(true);
+    pushHistorySnapshot(
+      remaining,
+      canvasWidth,
+      canvasHeight,
+      colorMode,
+      transparentCanvas,
+      activeLayerId
+    );
+    setRevision((r) => r + 1);
+  };
+
   const handleNewLayer = () => {
     if (!hasCanvas) return;
     const c = document.createElement('canvas');
@@ -2717,6 +2738,7 @@ export default function App() {
         onRenameLayer={handleRenameLayer}
         onChangeLayerBlendMode={handleChangeLayerBlendMode}
         onChangeLayerOpacity={handleChangeLayerOpacity}
+        onReorderLayer={handleReorderLayer}
         onNewLayer={handleNewLayer}
         onDeleteLayer={handleDeleteLayer}
         onDuplicateLayer={handleDuplicateLayer}
@@ -2888,9 +2910,7 @@ export default function App() {
                   if (slot === 1) setColor1(hex);
                   else setColor2(hex);
                 }}
-                onZoomStep={(delta) =>
-                  setZoom((z) => Math.max(0.25, Math.min(8, +(z + delta).toFixed(2))))
-                }
+                onSetZoom={setZoom}
                 onExitFreeHandRotate={() => setFreeHandRotateActive(false)}
                 onDropFiles={handleDropFiles}
               />

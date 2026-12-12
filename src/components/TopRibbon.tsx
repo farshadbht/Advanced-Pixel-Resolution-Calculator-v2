@@ -149,6 +149,7 @@ interface TopRibbonProps {
   onRenameLayer: (id: string, name: string) => void;
   onChangeLayerBlendMode: (id: string, blend: BlendMode) => void;
   onChangeLayerOpacity: (id: string, opacity: number) => void;
+  onReorderLayer: (fromLayerId: string, toBottomIndex: number) => void;
   onNewLayer: () => void;
   onDeleteLayer: () => void;
   onDuplicateLayer: () => void;
@@ -1503,7 +1504,7 @@ export function TopRibbon(props: TopRibbonProps) {
         <FloatingPortalMenu
           anchorEl={layersBtnRef.current}
           onClose={() => setOpenDropdown(null)}
-          minWidth={270}
+          minWidth={276}
           alignRight
         >
           <LayersPopover
@@ -1518,6 +1519,7 @@ export function TopRibbon(props: TopRibbonProps) {
             onRenameLayer={props.onRenameLayer}
             onChangeBlendMode={props.onChangeLayerBlendMode}
             onChangeOpacity={props.onChangeLayerOpacity}
+            onReorderLayer={props.onReorderLayer}
             onNewLayer={props.onNewLayer}
             onDeleteLayer={props.onDeleteLayer}
             onDuplicateLayer={props.onDuplicateLayer}
